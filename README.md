@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "130 passed". If `uv` is not installed, run
+with "134 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -215,6 +215,8 @@ which tools to call, can call several, and retries when a tool refuses a request
 | Citations checked in code after the answer | A key no tool returned is flagged, and an answer with no valid key is marked "unsupported". |
 | Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. Plain years (2022) are not figures and are not checked. |
 | One automatic repair round | If the checks find unknown keys, unverified numbers, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
+| Document search also runs the user's own question | The model's paraphrase can miss a heading the user's words match ("tested against" finds "Decide what you are testing against"); both result lists are merged. |
+| A province that shares its name with a town says so | "Quezon" as a province gets a note under the answer naming Quezon City and the towns, in case the user meant one of those. |
 | Winners come with a tally | `winners_by_area` always notes how many areas each candidate led, and takes a `leader` filter, so a 40-row cut can't hide the count. |
 | Arithmetic only through `calculate`, which refuses inputs no tool returned | The model never does sums in its head, and every computed number is still traceable to the data. |
 | Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there. This catches "right answer, wrong passage". |
@@ -248,6 +250,7 @@ they were not made for.
 | Run | Model | Score | Notes |
 | --- | --- | --- | --- |
 | 8 Dec 2026 | ollama:qwen3.5:9b | 17/24 | Before the repair round, tally note and directive refusals |
+| 8 Dec 2026 | ollama:qwen3.5:9b | 20/24 | With them; 5 answers revised, 4 then passed. Next: province-and-town notes, search with the user's own words |
 
 ### Known limits
 

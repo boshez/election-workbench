@@ -74,7 +74,9 @@ Rules:
    excerpt (a D key), put a short exact quote from it, 3 to 15 words, in double quotes just
    before the key, for example: start with "poll movements as the target" [D1].
 3. If the tools do not answer the question, start your reply with NOT FOUND and say what is
-   missing. Search the documents before deciding that.
+   missing. Search the documents before deciding that. If the documents mention the topic but
+   not the fact asked for, it is still NOT FOUND: start with NOT FOUND, then say what they do
+   cover, with citations.
 4. Check names before filtering: find_areas for places, list_contests for years and positions,
    list_signals for signal names. Positions are in capitals, for example PRESIDENT, SENATOR.
 5. If a tool replies AMBIGUOUS, ask the user which one they mean, listing the options in one
@@ -291,6 +293,10 @@ def build_tools(session: Session, results: ResultsTools | None, library: Library
             session.start_call("search_documents", arguments)
             query, k = arguments.pop("query"), arguments.pop("k", 5)
             hits = library.search(query, k=k, **arguments)
+            question = session.questions[-1] if session.questions else ""
+            if question and question.strip().lower() != query.strip().lower():
+                # The user's own words often match a heading the model's paraphrase misses.
+                hits = merge_hits(hits, library.search(question, k=k, **arguments), limit=k + 2)
             if not hits:
                 return "No documents match this search."
             blocks = []
@@ -305,6 +311,17 @@ def build_tools(session: Session, results: ResultsTools | None, library: Library
             search_documents, name="search_documents", args_schema=SearchDocumentsArgs,
             description="Search the team's document library and return numbered excerpts to cite."))
     return tools
+
+
+def merge_hits(first: list, second: list, limit: int) -> list:
+    """Take hits from both lists in turn, best first, without repeating a passage."""
+    merged, seen = [], set()
+    for pair in zip(first + [None] * len(second), second + [None] * len(first)):
+        for hit in pair:
+            if hit is not None and hit.chunk_id not in seen and len(merged) < limit:
+                seen.add(hit.chunk_id)
+                merged.append(hit)
+    return merged
 
 
 def _with_names(rows: list[dict]) -> list[dict]:
@@ -411,6 +428,7 @@ def _calculator(session: Session):
 _BRACKETS = re.compile(r"\[([^\]]+)\]")
 _KEY = re.compile(r"^[TD]\d+$")
 _NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+_NOT_FOUND = re.compile(r"(?:^|\n)[\s>*_#-]*NOT FOUND", re.IGNORECASE)
 _QUOTED = re.compile(r"[\"“]([^\"“”]{6,400})[\"”]\s*[,.;:]?\s*\[([^\]]+)\]")
 
 
@@ -588,15 +606,14 @@ def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _A
     asked_back = any(str(c.get("refused", "")).startswith("AMBIGUOUS") for c in calls)
     if gave_up:
         status = "gave_up"
-    elif text.upper().startswith("NOT FOUND"):
+    elif _NOT_FOUND.search(text):  # at the start of the reply or of any line
         status = "not_found"
     elif known:
         status = "answered"
     else:
         status = "clarify" if asked_back and "?" in text else "unsupported"
     failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
-    unverified = ([] if status in ("not_found", "clarify")
-                  else unverified_numbers(text, session.allowed_text()))
+    unverified = [] if status == "clarify" else unverified_numbers(text, session.allowed_text())
     return _Assessment(status, keys, known, [k for k in keys if k not in session.evidence],
                        unverified, failures, unquoted)
 

@@ -355,3 +355,40 @@ def test_winners_tally_and_leader_filter(results):
     assert set(out.data["province"]) == {"ANTIQUE"}
     assert out.notes[0].startswith("Areas led, out of 3:")
     assert "BRAVO led 1 areas: ANTIQUE." in out.notes[1]
+
+
+# ------------------------------------------------------ second round of fixes
+
+def test_a_province_that_shares_its_name_with_a_town_gets_a_note(loaded):
+    from workbench.tools import ResultsTools
+    loaded.execute("""INSERT INTO results SELECT * REPLACE ('ANTIQUE' AS city) FROM results
+                      WHERE province = 'ANTIQUE' AND city = 'SIBALOM'""")
+    notes = ResultsTools(loaded).contest_results(2022, "PRESIDENT", level="province", province="Antique").notes
+    assert any(n.startswith("ANTIQUE is also the name of a city or town (in ANTIQUE)") for n in notes)
+
+
+def test_merge_hits_alternates_and_drops_repeats():
+    from types import SimpleNamespace as Hit
+    from workbench.copilot import merge_hits
+    a = [Hit(chunk_id=c) for c in ("x", "y", "z")]
+    b = [Hit(chunk_id=c) for c in ("y", "w")]
+    assert [h.chunk_id for h in merge_hits(a, b, limit=4)] == ["x", "y", "w", "z"]  # x, y | (y), w | z
+    assert [h.chunk_id for h in merge_hits(a, b, limit=2)] == ["x", "y"]
+
+
+def test_document_search_also_uses_the_users_own_words():
+    from types import SimpleNamespace
+    seen = []
+    library = SimpleNamespace(search=lambda query, k=5, **kw: seen.append(query) or [])
+    ask("What should the index be tested against first?",
+        script(call("search_documents", query="index validation"), AIMessage(content="NOT FOUND.")),
+        library=library)
+    assert seen == ["index validation", "What should the index be tested against first?"]
+
+
+def test_not_found_counts_at_the_start_of_any_line_and_numbers_are_still_checked(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=1),
+                   AIMessage(content="Alpha had 1240 votes [T1].\n\n**NOT FOUND** - no total of 99,999 exists."))
+    answer = ask("What is the grand total?", model, results=results)
+    assert answer.status == "not_found"
+    assert answer.unverified_numbers == ["99999"]

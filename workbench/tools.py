@@ -131,6 +131,16 @@ class ResultsTools:
                 notes.append(f"Filtered to {column} = {clean_text(value)}.")
         if city and not province:
             self._refuse_ambiguous_city(year, position, clean_text(city) or "")
+        if province and not city:
+            towns = [r[0] for r in self.con.execute(
+                "SELECT DISTINCT province FROM results WHERE source_id = ? AND year = ? AND position = ? "
+                "AND city = ? AND is_geographic IS NOT FALSE ORDER BY 1",
+                [self.source_id, year, position, clean_text(province)]).fetchall()]
+            if towns:
+                name = clean_text(province)
+                notes.append(f"{name} is also the name of a city or town (in {', '.join(towns)}). These "
+                             f"rows are the whole province {name}; if the question meant the city or "
+                             "town, ask again naming it.")
         whole_country = level == "national" and not any(filters.values())
         if whole_country:
             notes.append("National totals include overseas and absentee posts.")
