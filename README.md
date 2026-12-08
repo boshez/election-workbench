@@ -31,11 +31,13 @@ with "95 passed". If `uv` is not installed, run
 ### 1. Get a results file
 
 The first adapter reads OpenHalalan's vote-count extract,
-`NLE_Vote_Counts_2007-2025.csv.gz`: one row per candidate per locality per election,
-2010 to 2025. **I could not confirm a public download link**, so check whether the
-firm already has it, or ask OpenHalalan. Its column layout here comes from a
-third-party analysis of the file; if your copy differs, the loader stops and lists
-the columns it found.
+`NLE_Vote_Counts_2007-2025.csv.gz`: one row per candidate per locality per election.
+It is in `data/output/` of https://github.com/RobertRLeung/openhalalan. If your copy's
+columns differ, the loader stops and lists the columns it found.
+
+**Data credit:** election results from OpenHalalan, under the Open Database License
+(ODbL). `data/workbench.duckdb` is built from it and falls under the same licence, so
+keep this credit with it.
 
 If the firm already has cleaned Philippine results in another format, write a new
 adapter instead (one function that returns the standard table; see
