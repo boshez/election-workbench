@@ -88,3 +88,15 @@ def test_misattributed_numbers_fail_the_answer():
     wrong = answer("x", misattributed=[{"number": "1,240", "said_of": "BRAVO", "belongs_to": ["ALPHA"]}])
     result = score(row, wrong)
     assert not result.passed and result.failed[0].startswith("misattributed 1,240 to BRAVO")
+
+
+def test_numbers_can_have_alternatives_and_calls_are_kept_for_the_log():
+    row = {**ROW, "expect_numbers": "31528888|58.77"}
+    assert score(row, answer("Marcos won with 58.77% [T1].", tools=["contest_results"])).passed
+    assert not score(row, answer("Marcos won easily [T1].", tools=["contest_results"])).passed
+    leaked = score(ROW, answer("Marcos won with 31,528,888 votes [T1].", tools=["contest_results"],
+                               leaked=["[calculate with values"]))
+    assert leaked.failed == ["tool command in answer (1)"]
+    refused = CopilotAnswer(question="q", status="clarify", text="Which one?", tool_calls=[
+        {"tool": "contest_results", "arguments": {"city": "San Jose"}, "refused": "AMBIGUOUS: SAN JOSE ..."}])
+    assert 'contest_results({"city": "San Jose"}) REFUSED: AMBIGUOUS' in score(ROW, refused).calls

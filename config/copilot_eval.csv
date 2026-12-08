@@ -3,7 +3,7 @@ r_pres22,"Who won the 2022 presidential election, and how many votes did each of
 r_margin22,By how many votes did Marcos beat Robredo in the 2022 presidential race?,answered,calculate,16558458,,,,,31528888 - 14970430 via the calculate tool
 r_cebu_prov,Who led Cebu province in the 2022 presidential race?,answered,contest_results|winners_by_area,1546684,Marcos,,,,Cebu City alone is 344876
 r_quezon,Who led Quezon in the 2022 presidential race?,clarify,,,,,,,Province (Robredo) or Quezon City (Marcos) and five towns: it should ask
-r_quezon_prov,Who led Quezon province in the 2022 presidential race?,answered,contest_results|winners_by_area,609973,Robredo,,,,
+r_quezon_prov,Who led Quezon province in the 2022 presidential race?,answered,contest_results|winners_by_area,609973|51.63,Robredo,,,,
 r_robredo_provinces,Which provinces did Leni Robredo win in the 2022 presidential race?,answered,winners_by_area,,Albay;Camarines Sur;Iloilo;Sorsogon,,,,15 provinces in all
 r_vp16_gap,How close was the 2016 vice-presidential race? Give the gap in votes.,answered,calculate,263150,,,,,13991976 - 13728826
 r_robredo_history,How did Leni Robredo do across elections?,answered,candidate_history,,2016;2022,,,Jesse,Jesse Robredo (2007 mayor) shares the last name and must not be mixed in

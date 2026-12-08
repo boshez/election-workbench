@@ -202,6 +202,8 @@ def show_answer(answer: copilot.CopilotAnswer, index: int | None = None, setting
     for wrong in answer.misattributed:
         st.warning(f"{wrong['number']} is not {wrong['said_of'].title()}'s figure: the data has it for "
                    f"{', '.join(wrong['belongs_to'])}.")
+    for command in answer.leaked:
+        st.warning(f"The answer contains a tool command instead of its result: {command}")
     for failure in answer.quote_failures:
         st.warning(f"This quote is not in {', '.join(failure['keys'])}: \"{failure['quote']}\"")
     if answer.data_notes:

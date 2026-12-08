@@ -528,6 +528,26 @@ def _words(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9%]+", text.lower().replace("’", "'")))
 
 
+_LINK = re.compile(r"\[([^\]]*)\]\([^)\s]*\)")
+
+
+def _unlink(text: str) -> str:
+    """"[request](https://foi.gov.ph/...)" -> "request": a quote copies the words, not the address."""
+    return _LINK.sub(r"\1", text)
+
+
+TOOL_NAMES = ("list_contests", "contest_results", "winners_by_area", "candidate_history", "find_areas",
+              "candidate_swing", "scenario_swing", "calculate", "list_signals", "attention",
+              "search_documents")
+_TOOL_TEXT = re.compile(r"\[\s*(?:" + "|".join(TOOL_NAMES) + r")\b[^\]\n]{0,80}"
+                        r"|\b(?:" + "|".join(TOOL_NAMES) + r")\s*\(\s*\w+\s*=[^)\n]{0,60}")
+
+
+def leaked_tool_calls(answer: str) -> list[str]:
+    """Tool commands written into the answer instead of run ("[calculate with values: ...]")."""
+    return [m.group(0).strip() for m in _TOOL_TEXT.finditer(answer)]
+
+
 def check_quotes(answer: str, evidence: dict[str, Evidence]) -> tuple[list[dict], list[str]]:
     """Quotes placed before document keys that are not in those passages, and document keys
     cited without a quote."""
@@ -539,7 +559,8 @@ def check_quotes(answer: str, evidence: dict[str, Evidence]) -> tuple[list[dict]
         quoted_at.add(match.start(2) - 1)
         quote = match.group(1)
         pieces = [p for p in re.split(r"\.\.\.|…", quote) if _words(p)]  # an elided quote
-        if not any(all(_words(p) in _words(evidence[k].text) for p in pieces) for k in keys):
+        if not any(all(_words(p) in _words(evidence[k].text) or _words(p) in _words(_unlink(evidence[k].text))
+                       for p in pieces) for k in keys):
             failures.append({"keys": keys, "quote": quote})
     unquoted = []
     for bracket in _BRACKETS.finditer(answer):
@@ -684,6 +705,7 @@ class CopilotAnswer:
     seconds: float = 0.0
     repaired: list[str] = field(default_factory=list)  # problems sent back to the model once
     misattributed: list[dict] = field(default_factory=list)  # numbers pinned on the wrong name
+    leaked: list[str] = field(default_factory=list)  # tool commands written into the text
 
     def render(self, verbose: bool = False) -> str:
         lines = []
@@ -715,6 +737,8 @@ class CopilotAnswer:
         for wrong in self.misattributed:
             lines.append(f"Warning: {wrong['number']} is not {wrong['said_of'].title()}'s figure "
                          f"(the data has it for {', '.join(wrong['belongs_to'])}).")
+        for command in self.leaked:
+            lines.append(f"Warning: the answer contains a tool command instead of its result: {command}")
         if self.unquoted_citations:
             lines.append(f"Note: {', '.join(self.unquoted_citations)} cited without a quote to check.")
         if self.sources:
@@ -762,6 +786,7 @@ class _Assessment:
     quote_failures: list[dict]
     unquoted: list[str]
     misattributed: list[dict] = field(default_factory=list)
+    leaked: list[str] = field(default_factory=list)
 
 
 def says_not_found(text: str, known: list[str]) -> bool:
@@ -781,16 +806,19 @@ def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _A
         status = "gave_up"
     elif says_not_found(text, known):
         status = "not_found"
+    elif asked_back and (text.rstrip(" *_\n").endswith("?") or not known):
+        status = "clarify" if "?" in text else "unsupported"  # it asked which place was meant
     elif known:
         status = "answered"
     else:
-        status = "clarify" if asked_back and "?" in text else "unsupported"
+        status = "unsupported"
     failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
-    unverified = [] if status == "clarify" else unverified_numbers(text, session.allowed_text())
-    misattributed = ([] if status == "clarify" else misattributed_numbers(
+    bare_question = status == "clarify" and not known
+    unverified = [] if bare_question else unverified_numbers(text, session.allowed_text())
+    misattributed = ([] if bare_question else misattributed_numbers(
         text, session.evidence, session.questions[-1] if session.questions else ""))
     return _Assessment(status, keys, known, [k for k in keys if k not in session.evidence],
-                       unverified, failures, unquoted, misattributed)
+                       unverified, failures, unquoted, misattributed, leaked_tool_calls(text))
 
 
 def _problems(check: _Assessment, calls: list[dict], can_search: bool) -> list[str]:
@@ -809,6 +837,9 @@ def _problems(check: _Assessment, calls: list[dict], can_search: bool) -> list[s
         out.append(f"{wrong['number']} is not {wrong['said_of'].title()}'s figure in the tool results "
                    f"(it goes with {', '.join(wrong['belongs_to'])}). Pair each number with the right "
                    "name and place.")
+    for command in check.leaked:
+        out.append(f"It contains a tool command instead of its result ({command}). Call the tool, "
+                   "cite its key, and write the result in words.")
     if check.status == "unsupported":
         out.append("It cites no tool result. If the tools answered the question, cite their keys; "
                    "if they did not, start your reply with NOT FOUND and say why.")
@@ -891,7 +922,7 @@ def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
         data_notes=[{"key": k, "note": n} for k in check.known for n in session.evidence[k].notes],
         quote_failures=check.quote_failures, unquoted_citations=check.unquoted,
         turn=conversation.turns, route=route, seconds=round(time.perf_counter() - started, 1),
-        repaired=repaired, misattributed=check.misattributed)
+        repaired=repaired, misattributed=check.misattributed, leaked=check.leaked)
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **answer_record(answer)}

@@ -287,3 +287,25 @@ def test_a_province_named_like_a_town_is_questioned_only_when_the_leaders_differ
     assert tools.province_reading_conflict(2022, "PRESIDENT", "Antique") is None  # Bravo led both
     assert tools.province_reading_conflict(2022, "GOVERNOR", "Cebu") is None  # a provincial race
     assert tools.province_reading_conflict(2022, "PRESIDENT", "Carcar") is None  # not a province
+
+
+def test_places_are_read_the_way_people_write_them(tools):
+    assert tools.resolve_area("province", "Cebu Province") == ("CEBU", "Read 'Cebu Province' as province CEBU.")
+    assert tools.resolve_area("province", "Province of Antique")[0] == "ANTIQUE"
+    assert tools.resolve_area("region", "Central Visayas")[0] == "REGION VII"
+    assert tools.resolve_area("city", "Cebu City") == ("CEBU CITY", None)  # stored with the word: kept
+    assert tools.resolve_area("province", "Atlantis") == ("ATLANTIS", None)
+    result = tools.contest_results(2022, "PRESIDENT", level="province", province="Antique Province", top_n=1)
+    assert list(result.data["province"]) == ["ANTIQUE"] and "Read 'Antique Province'" in result.notes[0]
+    found = tools.find_areas("Antique Province")
+    assert set(found.data["province"]) == {"ANTIQUE"} and "matching 'ANTIQUE'" in found.notes[0]
+
+
+def test_saying_city_rules_out_the_province_and_picks_a_clearly_largest_place(loaded):
+    loaded.execute("UPDATE results SET votes = votes * 10 WHERE province = 'BATANGAS' AND city = 'SAN JOSE'")
+    tools = ResultsTools(loaded)
+    with pytest.raises(ToolError, match="AMBIGUOUS: SAN JOSE"):
+        tools.contest_results(2022, "PRESIDENT", level="city", city="San Jose")  # no "city": still asks
+    result = tools.contest_results(2022, "PRESIDENT", level="city", city="San Jose City", top_n=1)
+    assert list(result.data["province"]) == ["BATANGAS"]
+    assert any("by far the largest" in note for note in result.notes)

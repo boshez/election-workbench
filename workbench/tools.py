@@ -12,6 +12,7 @@ become the tool descriptions the model reads.
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass, field
 
 import duckdb
@@ -26,6 +27,21 @@ LEVEL_COLUMNS = {
     "district": ["province", "district"],
     "city": ["province", "city"],  # city names repeat across provinces
 }
+# How people write places that the source stores plainly: "Quezon Province" is QUEZON,
+# "Cebu City" is CEBU (the source has no "CITY" suffixes), "Region IV-A" is REGION IV A.
+AREA_AFFIXES = {"province": (r"^PROVINCE OF\s+", r"\s+PROVINCE$"),
+                "city": (r"^CITY OF\s+", r"\s+CITY$")}
+REGION_NAMES = {
+    "NCR": "NATIONAL CAPITAL REGION", "METRO MANILA": "NATIONAL CAPITAL REGION",
+    "CAR": "CORDILLERA ADMINISTRATIVE REGION", "CORDILLERA": "CORDILLERA ADMINISTRATIVE REGION",
+    "ILOCOS": "REGION I", "ILOCOS REGION": "REGION I", "CAGAYAN VALLEY": "REGION II",
+    "CENTRAL LUZON": "REGION III", "CALABARZON": "REGION IV A", "MIMAROPA": "REGION IV B",
+    "BICOL": "REGION V", "BICOL REGION": "REGION V", "WESTERN VISAYAS": "REGION VI",
+    "CENTRAL VISAYAS": "REGION VII", "EASTERN VISAYAS": "REGION VIII",
+    "ZAMBOANGA PENINSULA": "REGION IX", "NORTHERN MINDANAO": "REGION X",
+    "DAVAO REGION": "REGION XI", "SOCCSKSARGEN": "REGION XII", "CARAGA": "REGION XIII",
+}
+
 SCOPE_RANK = {"national": 0, "region": 1, "province": 2, "district": 3, "city": 4}
 MAX_HISTORY_CONTESTS = 40
 MAX_HISTORY_ROWS = 200
@@ -106,6 +122,30 @@ class ResultsTools:
             [self.source_id]).fetchall()]
         raise ToolError(f"No data for {year}. Years loaded: {years}")
 
+    def _area_exists(self, column: str, name: str) -> bool:
+        return self.con.execute(f"SELECT 1 FROM results WHERE source_id = ? AND {column} = ? LIMIT 1",
+                                [self.source_id, name]).fetchone() is not None
+
+    def _area_spellings(self, column: str, name: str) -> list[str]:
+        """Other ways to read a place name, most likely first (see AREA_AFFIXES, REGION_NAMES)."""
+        forms = [re.sub(pattern, "", name) for pattern in AREA_AFFIXES.get(column, ())]
+        forms = [f for f in forms if f != name] + [name]
+        forms += [re.sub(r"[^A-Z0-9]+", " ", f).strip() for f in forms]  # "IV-A" -> "IV A"
+        if column == "region":
+            forms += [REGION_NAMES[f] for f in forms if f in REGION_NAMES]
+        return [f for f in dict.fromkeys(forms) if f and f != name]
+
+    def resolve_area(self, column: str, value: str) -> tuple[str, str | None]:
+        """The stored name for a place as people write it, and a note if it was read another way.
+        Names that really are stored with the word stay as they are (MOUNTAIN PROVINCE)."""
+        name = clean_text(value) or ""
+        if self._area_exists(column, name):
+            return name, None
+        for form in self._area_spellings(column, name):
+            if self._area_exists(column, form):
+                return form, f"Read {value!r} as {column} {form}."
+        return name, None
+
     def _aggregate(self, year: int, position: str, level: str, region: str | None,
                    province: str | None, city: str | None) -> tuple[pd.DataFrame, list[str], list[str]]:
         """Votes per candidate per area, with race totals, shares and ranks."""
@@ -123,21 +163,31 @@ class ResultsTools:
         notes = []
         where = ["source_id = ?", "year = ?", "position = ?"]
         params: list = [self.source_id, year, position]
+        said_city = bool(city) and bool(re.search(r"\bCITY\b", (clean_text(city) or "")))
         filters = {"region": region, "province": province, "city": city}
-        for column, value in filters.items():
+        for column, value in list(filters.items()):
             if value:
+                name, reading = self.resolve_area(column, value)
+                filters[column] = name
                 where.append(f"{column} = ?")
-                params.append(clean_text(value))
-                notes.append(f"Filtered to {column} = {clean_text(value)}.")
+                params.append(name)
+                notes.append(reading or f"Filtered to {column} = {name}.")
+        region, province, city = filters["region"], filters["province"], filters["city"]
         if city and not province:
-            self._refuse_ambiguous_city(year, position, clean_text(city) or "")
+            chosen = self._refuse_ambiguous_city(year, position, city, said_city=said_city)
+            if chosen:  # "Quezon City": the one in NCR, far larger than the towns of that name
+                province = chosen
+                where.append("province = ?")
+                params.append(chosen)
+                notes.append(f"Several places are named {city}; read the city as the one in {chosen}, "
+                             "by far the largest. Name the province to choose another.")
         if province and not city:
             towns = [r[0] for r in self.con.execute(
                 "SELECT DISTINCT province FROM results WHERE source_id = ? AND year = ? AND position = ? "
                 "AND city = ? AND is_geographic IS NOT FALSE ORDER BY 1",
-                [self.source_id, year, position, clean_text(province)]).fetchall()]
+                [self.source_id, year, position, province]).fetchall()]
             if towns:
-                name = clean_text(province)
+                name = province
                 notes.append(f"{name} is also the name of a city or town (in {', '.join(towns)}). These "
                              f"rows are the whole province {name}; if the question meant the city or "
                              "town, ask again naming it.")
@@ -176,18 +226,30 @@ class ResultsTools:
             notes.append("Some areas have zero recorded votes; their shares are empty.")
         return frame, group, notes
 
-    def _refuse_ambiguous_city(self, year: int, position: str, name: str) -> None:
+    def _refuse_ambiguous_city(self, year: int, position: str, name: str,
+                               said_city: bool = False) -> str | None:
         """A city name that is also a province, or names towns in several provinces, is a guess
-        waiting to happen ("Cebu", "Quezon", "San Jose"): refuse and list the choices."""
+        waiting to happen ("Cebu", "Quezon", "San Jose"): refuse and list the choices.
+
+        "Cebu City" (said_city) rules out the province, and when one place of that name has at
+        least three times the votes of any other ("Quezon City"), returns its province instead.
+        """
         provinces = [r[0] for r in self.con.execute(
             "SELECT DISTINCT province FROM results WHERE source_id = ? AND year = ? AND position = ? "
             "AND city = ? AND is_geographic IS NOT FALSE ORDER BY 1",
             [self.source_id, year, position, name]).fetchall()]
         is_province = self.con.execute(
             "SELECT 1 FROM results WHERE source_id = ? AND year = ? AND province = ? LIMIT 1",
-            [self.source_id, year, name]).fetchone() is not None
+            [self.source_id, year, name]).fetchone() is not None and not said_city
         if not is_province and len(provinces) <= 1:
-            return
+            return None
+        if said_city and len(provinces) > 1:
+            sizes = self.con.execute(
+                "SELECT province, SUM(votes) FROM results WHERE source_id = ? AND year = ? AND position = ? "
+                "AND city = ? AND is_geographic IS NOT FALSE GROUP BY 1 ORDER BY 2 DESC",
+                [self.source_id, year, position, name]).fetchall()
+            if len(sizes) > 1 and sizes[0][1] >= 3 * max(sizes[1][1], 1):
+                return sizes[0][0]
         options = ([f"the province {name} (level=province, province={name})"] if is_province else [])
         options += [f"the city or town {name} in {p} (province={p}, city={name})" for p in provinces]
         title = name.title()
@@ -574,19 +636,26 @@ class ResultsTools:
         Use it to get the exact spelling before calling the other tools.
         """
         text = clean_text(query) or ""
-        pattern = f"%{_escape_like(text)}%"
-        where = ("source_id = ? AND is_geographic IS NOT FALSE AND (province LIKE ? ESCAPE '\\' "
-                 "OR city LIKE ? ESCAPE '\\' OR region LIKE ? ESCAPE '\\')")
-        params: list = [self.source_id, pattern, pattern, pattern]
-        if year is not None:
-            where += " AND year = ?"
-            params.append(year)
-        frame = self.con.execute(f"""
-            SELECT region, province, city, MIN(year) AS first_year, MAX(year) AS last_year,
-                   COUNT(DISTINCT year) AS years
-            FROM results WHERE {where}
-            GROUP BY region, province, city ORDER BY province, city LIMIT 50""", params).df()
         notes = []
+        readings = [text] + [f for column in ("province", "city", "region")
+                             for f in self._area_spellings(column, text)]
+        for reading in dict.fromkeys(readings):  # "Quezon Province" finds QUEZON, not MOUNTAIN PROVINCE
+            pattern = f"%{_escape_like(reading)}%"
+            where = ("source_id = ? AND is_geographic IS NOT FALSE AND (province LIKE ? ESCAPE '\\' "
+                     "OR city LIKE ? ESCAPE '\\' OR region LIKE ? ESCAPE '\\')")
+            params: list = [self.source_id, pattern, pattern, pattern]
+            if year is not None:
+                where += " AND year = ?"
+                params.append(year)
+            frame = self.con.execute(f"""
+                SELECT region, province, city, MIN(year) AS first_year, MAX(year) AS last_year,
+                       COUNT(DISTINCT year) AS years
+                FROM results WHERE {where}
+                GROUP BY region, province, city ORDER BY province, city LIMIT 50""", params).df()
+            if not frame.empty:
+                if reading != text:
+                    notes.append(f"Nothing contains {text!r}; these are the places matching {reading!r}.")
+                break
         if frame.empty:
             names = [r[0] for r in self.con.execute("""
                 SELECT DISTINCT name FROM (

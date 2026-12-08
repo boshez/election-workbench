@@ -470,3 +470,29 @@ def test_not_found_in_words_counts_unless_data_is_cited():
         assert says_not_found(text, ["D1"]), text
     assert not says_not_found("The documents do not mention turnout, but Ana Alpha led [T1].", ["T1"])
     assert not says_not_found("Ana Alpha led. The documents do not say why [D1].", ["D1"])
+
+
+def test_tool_commands_written_into_the_answer_are_caught():
+    from workbench.copilot import leaked_tool_calls
+    text = ("Marcos received [calculate with values: [442393, 1181533] and operation: share_pct] [T1]. "
+            "Then contest_results(year=2022, position='PRESIDENT') shows more.")
+    assert [c.split()[0] for c in leaked_tool_calls(text)] == ["[calculate", "contest_results(year=2022,"]
+    assert leaked_tool_calls("I cannot calculate a national sum; attention (pageviews) rose [T1].") == []
+
+
+def test_a_question_back_after_an_ambiguous_place_is_a_question_even_with_a_citation(loaded):
+    results = ResultsTools(loaded)
+    model = script(call("contest_results", year=2022, position="PRESIDENT", level="city", city="San Jose"),
+                   call("contest_results", year=2022, position="PRESIDENT", level="province", top_n=1),
+                   AIMessage(content="Do you mean San Jose in Antique or in Batangas? Ana Alpha led overall [T2]?"))
+    assert ask("Who led San Jose?", model, results=results).status == "clarify"
+
+
+def test_a_quote_need_not_copy_a_link_address():
+    from workbench.copilot import Evidence, check_quotes
+    passage = ("Mother tongue appears only as a [freedom-of-information request](https://foi.gov.ph/x), "
+               "so confirm it is a ready download.")
+    evidence = {"D1": Evidence("D1", "document", "search_documents", {}, "guide", passage)}
+    good = 'It says "appears only as a freedom-of-information request, so confirm it is a ready download" [D1].'
+    assert check_quotes(good, evidence)[0] == []
+    assert check_quotes('It says "appears only as a census table" [D1].', evidence)[0] != []

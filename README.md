@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "149 passed". If `uv` is not installed, run
+with "155 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -218,10 +218,12 @@ which tools to call, can call several, and retries when a tool refuses a request
 | Each number checked against the right name | A figure that came from Robredo's row but is written next to Marcos (or the wrong province) is flagged, in the same sentence. It catches the error the number check can't: a real number from the data, pinned on the wrong person. |
 | One automatic repair round | If the checks find unknown keys, unverified numbers, numbers on the wrong name, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
 | Document search also runs the user's own question | The model's paraphrase can miss a heading the user's words match ("tested against" finds "Decide what you are testing against"); both result lists are merged. |
+| Places read the way people write them | "Quezon Province" is QUEZON, "Cebu City" is CEBU, "Region IV-A", "NCR" and "Calabarzon" find their regions, and a note under the answer says how the name was read. Names stored with the word stay as they are (Mountain Province). "Quezon City" means the Quezon in NCR because it has far more votes than any town of that name; "San Jose City" still asks, since no San Jose is clearly the largest. |
 | A province that shares its name with a town is checked | "Who led Quezon?" could mean the province (Robredo) or Quezon City (Marcos). When the readings have different leaders, code refuses the province total and the copilot asks which one; when they agree (Cebu, Iloilo) it answers, with a note naming the towns. Saying "province" in the question, or earlier in the conversation, skips the question. |
 | Winners come with a tally | `winners_by_area` always notes how many areas each candidate led, and takes a `leader` filter, so a 40-row cut can't hide the count. |
 | Arithmetic only through `calculate`, which refuses inputs no tool returned | The model never does sums in its head, and every computed number is still traceable to the data. |
-| Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there. This catches "right answer, wrong passage". |
+| Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there (link addresses in the passage are ignored). This catches "right answer, wrong passage". |
+| Tool commands in the answer are caught | Small models sometimes write "[calculate with values: ...]" into the text instead of running the tool. Code spots it, sends it back once, and warns if it stays. |
 | Ambiguous place names come back as a question | "Cebu", "Quezon" or "San Jose" without a province is refused with the options, and the copilot asks which one (status "clarify") instead of guessing. |
 | Memory within a conversation | Earlier results stay citable and the model sees the last 3 turns, so "and in 2016?" works. |
 | Readable names | Tool rows carry `candidate_name` ("Bongbong Marcos") next to the stored form ("MARCOS, BONGBONG"). |
@@ -244,8 +246,8 @@ uv run python -m workbench.eval_copilot --ids r_swing,d_first_test
 ```
 
 Each answer is graded in code: status, tools called (`a|b` in the file means either will
-do), expected numbers and phrases, cited source, and the copilot's own checks. It prints a score by group and saves every answer
-to `data/logs/eval_<time>.csv`. Run it after any change, and to compare models: the full
+do), expected numbers (`a|b` again: votes or share, say) and phrases, cited source, and the copilot's own checks. It prints a score by group and saves every answer
+to `data/logs/eval_<time>.csv`, with every tool call and its arguments. Run it after any change, and to compare models: the full
 set once is about 100 model calls, so on Gemini's free tier run it on its own day (or use
 the local model). Add real questions from the team as they come in, so the fixes are tested on questions
 they were not made for.
@@ -255,6 +257,7 @@ they were not made for.
 | 8 Dec 2026 | ollama:qwen3.5:9b | 17/24 | Before the repair round, tally note and directive refusals |
 | 8 Dec 2026 | ollama:qwen3.5:9b | 20/24 | With them; 5 answers revised, 4 then passed. Next: province-and-town notes, search with the user's own words |
 | 8 Dec 2026 | ollama:qwen3.5:9b | 20/24 | Same code run again: same score, but 3 of the 4 failures were other questions, so single answers flip by chance. Only `r_quezon` failed all three runs; now checked in code |
+| 8 Dec 2026 | ollama:qwen3.5:9b | 46/52 (88%) | 26 questions, twice. Only `r_quezon_prov` failed both runs, most likely because "Quezon Province" matched nothing and the area search suggested Mountain Province. Fixed with the place-name reading above; tool commands in answers now caught |
 
 ### Known limits
 

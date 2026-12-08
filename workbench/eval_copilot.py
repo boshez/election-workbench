@@ -3,7 +3,7 @@
 Each question in config/copilot_eval.csv says what a good answer looks like:
     expect_status   answered, not_found or clarify (several allowed, joined by |)
     expect_tools    tools that must be called, joined by ; (a|b means either will do)
-    expect_numbers  numbers the answer must contain, joined by ; (commas optional)
+    expect_numbers  numbers the answer must contain, joined by ; (commas optional); a|b means either
     expect_all      phrases that must all appear, joined by ;
     expect_any      phrases of which at least one must appear, joined by |
     expect_source   text that must appear in at least one cited source's label
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import sys
 import time
@@ -65,6 +66,13 @@ class Score:
     seconds: float = 0.0
     answer: str = ""
     repaired: bool = False
+    calls: str = ""  # every tool call with its arguments, and why it was refused
+
+
+def _calls_text(answer: CopilotAnswer) -> str:
+    return " || ".join(
+        f"{c['tool']}({json.dumps(c.get('arguments', {}), ensure_ascii=False)})"
+        + (f" REFUSED: {str(c['refused'])[:160]}" if c.get("refused") else "") for c in answer.tool_calls)
 
 
 def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
@@ -80,8 +88,8 @@ def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
     if missing_tools:
         failed.append(f"tools {missing_tools}")
     found = _numbers(answer.text)
-    missing_numbers = [n for n in _split(row.get("expect_numbers"), ";")
-                       if n.replace(",", "") not in found]
+    missing_numbers = [n for n in _split(row.get("expect_numbers"), ";")  # "609973|51.63": either
+                       if not any(a.strip().replace(",", "") in found for a in n.split("|"))]
     if missing_numbers:
         failed.append(f"numbers {missing_numbers}")
     missing_phrases = [p for p in _split(row.get("expect_all"), ";") if _plain(p) not in text]
@@ -105,8 +113,10 @@ def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
                                                    for w in answer.misattributed))
     if answer.quote_failures:
         failed.append(f"quotes not in passage ({len(answer.quote_failures)})")
+    if answer.leaked:
+        failed.append(f"tool command in answer ({len(answer.leaked)})")
     return Score(row["id"], run, not failed, failed, answer.status, called, answer.seconds,
-                 answer.text, bool(answer.repaired))
+                 answer.text, bool(answer.repaired), _calls_text(answer))
 
 
 def run_eval(rows: list[dict], ask: Callable[[str], CopilotAnswer], runs: int = 1,
@@ -174,10 +184,10 @@ def save(scores: list[Score], model: str, out_dir: Path = OUT_DIR) -> Path:
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(["id", "run", "passed", "failed", "status", "tools", "seconds", "repaired",
-                         "model", "answer"])
+                         "model", "answer", "calls"])
         for s in scores:
             writer.writerow([s.id, s.run, s.passed, " | ".join(s.failed), s.status, ";".join(s.tools),
-                             s.seconds, s.repaired, model, s.answer])
+                             s.seconds, s.repaired, model, s.answer, s.calls])
     return path
 
 
