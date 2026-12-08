@@ -62,7 +62,9 @@ Tools:
   from earlier tool results.
 - list_signals and attention read daily Wikipedia pageviews: attention to people, issues and
   pastimes in the Philippines and Pakistan.
-- search_documents searches the team's document library: rules, methods, plans and write-ups.
+- search_documents searches the team's document library: rules, methods, plans, research
+  briefs and write-ups, including notes on data sources such as Google Trends, GDELT and
+  Wikipedia, and the cultural index guide.
 
 Rules:
 1. Every number in your answer must come from a tool result in this conversation, copied as
@@ -71,7 +73,8 @@ Rules:
 2. Cite every fact with its key in square brackets, like [T1] or [D3]. When you cite a document
    excerpt (a D key), put a short exact quote from it, 3 to 15 words, in double quotes just
    before the key, for example: start with "poll movements as the target" [D1].
-3. If the tools do not answer the question, start your reply with NOT FOUND and say what is missing.
+3. If the tools do not answer the question, start your reply with NOT FOUND and say what is
+   missing. Search the documents before deciding that.
 4. Check names before filtering: find_areas for places, list_contests for years and positions,
    list_signals for signal names. Positions are in capitals, for example PRESIDENT, SENATOR.
 5. If a tool replies AMBIGUOUS, ask the user which one they mean, listing the options in one
@@ -197,6 +200,7 @@ class WinnersArgs(BaseModel):
     level: Level = Field("province", description="Geographic level of the areas")
     region: str | None = Field(None, description="Only this region")
     province: str | None = Field(None, description="Only this province")
+    leader: str | None = Field(None, description="Last name: keep only the areas this candidate led")
 
 
 class CandidateHistoryArgs(BaseModel):
@@ -320,7 +324,11 @@ def _results_runner(session: Session, name: str, method, kind: str = "results"):
             result = method(**arguments)
         except ToolError as error:
             session.calls[-1]["refused"] = str(error)
-            return f"Tool refused (no key, nothing to cite): {error}"
+            if str(error).startswith("AMBIGUOUS"):
+                return f"Tool refused (no key, nothing to cite): {error}"
+            return (f"Tool refused (no key, nothing to cite): {error} Retry with corrected "
+                    "arguments; if the question cannot be answered this way, reply starting "
+                    "with NOT FOUND and say why.")
         payload = result.to_dict(max_rows=MAX_ROWS)
         if payload["truncated"]:
             payload["notes"] = [f"Only the first {MAX_ROWS} of {payload['row_count']} rows are shown. "
@@ -429,9 +437,16 @@ def _numbers(text: str) -> set[str]:
     return found
 
 
+_YEAR = re.compile(r"(?<![\w.,])(?:19[5-9]\d|20[0-4]\d)(?![\w.,]\d)")
+
+
 def unverified_numbers(answer: str, allowed_text: str) -> list[str]:
-    """Numbers in the answer (100 or more, or with decimals) that no tool result contains."""
-    stripped = _BRACKETS.sub(" ", answer)  # citation keys are not numbers
+    """Numbers in the answer (100 or more, or with decimals) that no tool result contains.
+
+    Plain years (1950 to 2049, written without a comma) are not checked: they name
+    elections and dates, and are not figures from the data.
+    """
+    stripped = _YEAR.sub(" ", _BRACKETS.sub(" ", answer))  # citation keys and years are not figures
     allowed = _numbers(allowed_text)
     out = []
     for value in sorted(_numbers(stripped)):
@@ -458,7 +473,8 @@ def check_quotes(answer: str, evidence: dict[str, Evidence]) -> tuple[list[dict]
             continue
         quoted_at.add(match.start(2) - 1)
         quote = match.group(1)
-        if not any(_words(quote) in _words(evidence[k].text) for k in keys):
+        pieces = [p for p in re.split(r"\.\.\.|…", quote) if _words(p)]  # an elided quote
+        if not any(all(_words(p) in _words(evidence[k].text) for p in pieces) for k in keys):
             failures.append({"keys": keys, "quote": quote})
     unquoted = []
     for bracket in _BRACKETS.finditer(answer):
@@ -494,6 +510,7 @@ class CopilotAnswer:
     turn: int = 1
     route: str | None = None
     seconds: float = 0.0
+    repaired: list[str] = field(default_factory=list)  # problems sent back to the model once
 
     def render(self, verbose: bool = False) -> str:
         lines = []
@@ -514,6 +531,8 @@ class CopilotAnswer:
         if self.status == "gave_up":
             lines.append("The copilot hit its step limit before finishing.\n")
         lines.append(self.text)
+        if self.repaired:
+            lines.append(f"\n(Checked and revised once: {'; '.join(self.repaired)})")
         if self.unknown_keys:
             lines.append(f"\nWarning: cites {self.unknown_keys}, which no tool returned.")
         if self.unverified_numbers:
@@ -548,11 +567,72 @@ def route_question(model, question: str) -> str:
     return "both"
 
 
+REPAIR_INTRO = ("[Automatic check, not from the user] Your last reply has problems. "
+                "Fix them and give your full answer again:")
+
+
+@dataclass
+class _Assessment:
+    status: str
+    keys: list[str]
+    known: list[str]
+    unknown: list[str]
+    unverified: list[str]
+    quote_failures: list[dict]
+    unquoted: list[str]
+
+
+def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _Assessment:
+    keys = cited_keys(text)
+    known = [k for k in keys if k in session.evidence]
+    asked_back = any(str(c.get("refused", "")).startswith("AMBIGUOUS") for c in calls)
+    if gave_up:
+        status = "gave_up"
+    elif text.upper().startswith("NOT FOUND"):
+        status = "not_found"
+    elif known:
+        status = "answered"
+    else:
+        status = "clarify" if asked_back and "?" in text else "unsupported"
+    failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
+    unverified = ([] if status in ("not_found", "clarify")
+                  else unverified_numbers(text, session.allowed_text()))
+    return _Assessment(status, keys, known, [k for k in keys if k not in session.evidence],
+                       unverified, failures, unquoted)
+
+
+def _problems(check: _Assessment, calls: list[dict], can_search: bool) -> list[str]:
+    """What to send back to the model, in its own terms. Empty means the answer stands."""
+    out = []
+    if check.unknown:
+        out.append(f"It cites {', '.join(check.unknown)}, which no tool returned (a refused call "
+                   "has no key). Cite only keys that tools returned.")
+    if check.unverified:
+        out.append(f"These numbers are in no tool result: {', '.join(check.unverified)}. Remove "
+                   "them, or work them out with calculate and cite its key.")
+    for failure in check.quote_failures:
+        out.append(f"The quote \"{failure['quote']}\" is not in {', '.join(failure['keys'])}. "
+                   "Quote the passage word for word.")
+    if check.status == "unsupported":
+        out.append("It cites no tool result. If the tools answered the question, cite their keys; "
+                   "if they did not, start your reply with NOT FOUND and say why.")
+    searched = any(c["tool"] == "search_documents" for c in calls)
+    if check.status == "not_found" and can_search and not searched:
+        out.append("It says NOT FOUND without searching the team's documents. Search them with "
+                   "search_documents first: they cover methods, data sources and plans.")
+    return out
+
+
 def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
                 library: Library | None = None, signals=None, model_name: str = "",
                 recursion_limit: int = RECURSION_LIMIT, log_path: Path | None = LOG_PATH,
-                conversation: Conversation | None = None, use_router: bool = False) -> CopilotAnswer:
+                conversation: Conversation | None = None, use_router: bool = False,
+                repair: bool = True) -> CopilotAnswer:
+    """Answer one question. If the code checks find problems (unknown keys, unverified numbers,
+    misquotes, no citations, NOT FOUND without searching), the problems go back to the model
+    once, and the revised answer is checked again and kept."""
     from langchain.agents import create_agent
+    from langchain_core.messages import HumanMessage
     from langgraph.errors import GraphRecursionError
 
     started = time.perf_counter()
@@ -566,51 +646,56 @@ def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
     route = None
     if use_router and conversation.turns == 0:  # follow-ups lean on context a router can't see
         route = route_question(model, question)
+    repaired: list[str] = []
     if route == "out_of_scope":
         text, gave_up, state = OUT_OF_SCOPE, False, None
+        check = _assess(text, gave_up, [], session)
     else:
         kinds = {"results": {"results", "signals"}, "documents": {"documents"}}.get(route)
         agent = create_agent(model, build_tools(session, results, library, signals, kinds),
                              system_prompt=SYSTEM_PROMPT)
-        history = conversation.recent(MEMORY_TURNS)
-        try:
-            state = agent.invoke({"messages": history + [{"role": "user", "content": question}]},
-                                 config={"recursion_limit": recursion_limit})
-            text, gave_up = _text_of(state["messages"][-1]), False
-        except GraphRecursionError:
-            state = None
-            text, gave_up = "NOT FOUND. The copilot used too many steps without reaching an answer.", True
+
+        def run(messages):
+            try:
+                state = agent.invoke({"messages": messages}, config={"recursion_limit": recursion_limit})
+                return state, _text_of(state["messages"][-1]), False
+            except GraphRecursionError:
+                return None, ("NOT FOUND. The copilot used too many steps without reaching an "
+                              "answer."), True
+
+        state, text, gave_up = run(conversation.recent(MEMORY_TURNS)
+                                   + [{"role": "user", "content": question}])
+        check = _assess(text, gave_up, session.calls[first_call:], session)
+        can_search = library is not None and (kinds is None or "documents" in kinds)
+        problems = _problems(check, session.calls[first_call:], can_search) if repair and state else []
+        if problems:
+            note = REPAIR_INTRO + "\n" + "\n".join(f"- {p}" for p in problems)
+            try:
+                second, second_text, second_gave_up = run(state["messages"] + [HumanMessage(note)])
+            except Exception as error:  # noqa: BLE001  (a failed repair keeps the first answer)
+                print(f"Repair round failed, keeping the first answer: {error!r}", file=sys.stderr)
+                second = None
+            if second is not None:
+                state, text, gave_up = second, second_text, second_gave_up
+                check = _assess(text, gave_up, session.calls[first_call:], session)
+                repaired = problems
     if state is not None:
         conversation.messages = state["messages"]
     conversation.turns += 1
 
     calls = session.calls[first_call:]
-    keys = cited_keys(text)
-    known = [k for k in keys if k in session.evidence]
-    sources = [{"key": k, "kind": session.evidence[k].kind, "label": session.evidence[k].label}
-               for k in known]
-    asked_back = any(str(c.get("refused", "")).startswith("AMBIGUOUS") for c in calls)
-    if gave_up:
-        status = "gave_up"
-    elif text.upper().startswith("NOT FOUND"):
-        status = "not_found"
-    elif known:
-        status = "answered"
-    else:
-        status = "clarify" if asked_back and "?" in text else "unsupported"
-    failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
-
     answer = CopilotAnswer(
-        question=question, status=status, text=text, sources=sources,
-        unknown_keys=[k for k in keys if k not in session.evidence],
-        unverified_numbers=[] if status in ("not_found", "clarify")
-        else unverified_numbers(text, session.allowed_text()),
+        question=question, status=check.status, text=text,
+        sources=[{"key": k, "kind": session.evidence[k].kind, "label": session.evidence[k].label}
+                 for k in check.known],
+        unknown_keys=check.unknown, unverified_numbers=check.unverified,
         tool_calls=calls, model=model_name,
         uncited=[{"key": k, "label": e.label} for k, e in session.evidence.items()
-                 if k not in before and k not in known],
-        data_notes=[{"key": k, "note": n} for k in known for n in session.evidence[k].notes],
-        quote_failures=failures, unquoted_citations=unquoted, turn=conversation.turns,
-        route=route, seconds=round(time.perf_counter() - started, 1))
+                 if k not in before and k not in check.known],
+        data_notes=[{"key": k, "note": n} for k in check.known for n in session.evidence[k].notes],
+        quote_failures=check.quote_failures, unquoted_citations=check.unquoted,
+        turn=conversation.turns, route=route, seconds=round(time.perf_counter() - started, 1),
+        repaired=repaired)
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **asdict(answer)}

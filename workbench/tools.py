@@ -180,8 +180,13 @@ class ResultsTools:
             return
         options = ([f"the province {name} (level=province, province={name})"] if is_province else [])
         options += [f"the city or town {name} in {p} (province={p}, city={name})" for p in provinces]
-        raise ToolError(f"AMBIGUOUS: {name} could mean " + "; ".join(options)
-                        + ". Ask the user which one they mean, unless the question already says.")
+        title = name.title()
+        human = ([f"the province of {title}"] if is_province else []) + \
+            ([f"the city or town of {title} in " + ", ".join(p.title().replace("Ncr", "NCR") for p in provinces)]
+             if provinces else [])
+        raise ToolError(f"AMBIGUOUS: {name} could mean " + "; ".join(options) + ". Do not pick one "
+                        f"and do not call another tool: reply to the user with a question such as "
+                        f"\"Do you mean {' or '.join(human)}?\"")
 
     # ------------------------------------------------------------------- tools
 
@@ -224,11 +229,14 @@ class ResultsTools:
         return ToolResult("contest_results", args, frame[columns], notes, self._provenance())
 
     def winners_by_area(self, year: int, position: str, level: str = "province",
-                        region: str | None = None, province: str | None = None) -> ToolResult:
+                        region: str | None = None, province: str | None = None,
+                        leader: str | None = None) -> ToolResult:
         """The leading candidate in each area, with the runner-up and the margin.
 
         Single-seat races only (president, governor, mayor and so on). margin_pct is
         the gap between first and second place as a share of all votes in the area.
+        leader (a last name) keeps only the areas that candidate led. The notes always
+        count how many areas each candidate led, even when the rows are cut short.
         """
         position = clean_text(position) or ""
         self._require_contest(year, position)
@@ -259,8 +267,18 @@ class ResultsTools:
             out = out.drop(columns="_all")
         if out["tie"].any():
             notes.append("At least one area is a tie on these numbers.")
+        if group:
+            tally = out["leader"].value_counts()
+            notes.insert(0, f"Areas led, out of {len(out)}: "
+                         + "; ".join(f"{name} {count}" for name, count in tally.items()) + ".")
+        if leader:
+            last = clean_text(leader) or ""
+            out = out[out["leader"].str.startswith(f"{last},")].reset_index(drop=True)
+            if group:
+                names = out[group[-1]].astype(str).tolist()
+                notes.insert(1, f"{last} led {len(out)} areas: {', '.join(names) or 'none'}.")
         args = {"year": year, "position": position, "level": level, "region": region,
-                "province": province}
+                "province": province, "leader": leader}
         return ToolResult("winners_by_area", args, out, notes, self._provenance())
 
     def candidate_history(self, last_name: str, first_name: str | None = None) -> ToolResult:

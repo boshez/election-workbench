@@ -34,7 +34,7 @@ def test_a_good_answer_passes():
     ("Marcos: 31,528,888 votes.", ["contest_results"], {}, "none"),
     ("Marcos won 31,528,888; so did Jesse.", ["contest_results"], {}, "forbidden"),
     ("Marcos won with 31,528,888 votes.", ["contest_results"], {"unverified_numbers": ["5"]}, "unverified"),
-    ("Marcos won with 31,528,888 votes.", ["contest_results"], {"quote_failures": [{"keys": ["D1"], "quote": "x"}]}, "1"),
+    ("Marcos won with 31,528,888 votes.", ["contest_results"], {"quote_failures": [{"keys": ["D1"], "quote": "x"}]}, "quotes"),
 ])
 def test_each_expectation_can_fail(text, tools, extra, reason):
     result = score(ROW, answer(text, tools=tools, **extra))
@@ -72,6 +72,12 @@ def test_shipped_questions_are_well_formed():
     assert len(ids) == len(set(ids)) >= 20
     for row in rows:
         assert set(row["expect_status"].split("|")) <= STATUSES, row["id"]
-        tools = {t for t in row["expect_tools"].split(";") if t}
+        tools = {t for group in row["expect_tools"].split(";") for t in group.split("|") if t}
         assert tools <= TOOLS, row["id"]
         assert row["id"].split("_")[0] in {"r", "s", "d", "n", "m"}
+
+
+def test_either_of_two_tools_will_do():
+    row = {"id": "m_x", "question": "q", "expect_tools": "contest_results|winners_by_area;search_documents"}
+    assert score(row, answer("x", tools=["winners_by_area", "search_documents"])).passed
+    assert not score(row, answer("x", tools=["winners_by_area"])).passed

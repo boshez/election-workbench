@@ -49,6 +49,7 @@ def library(tmp_path):
 
 
 def ask(question, model, results=None, library=None, **kwargs):
+    kwargs.setdefault("repair", False)  # these tests look at the checks; repair has its own tests
     return ask_copilot(question, model=model, results=results, library=library,
                        model_name="scripted", log_path=None, **kwargs)
 
@@ -294,3 +295,63 @@ def test_tool_rows_carry_readable_names_and_progress_is_reported(results):
         results=results, conversation=conversation)
     assert seen == ["contest_results"]
     assert '"candidate_name": "Ana Alpha"' in conversation.session.evidence["T1"].text
+
+
+# ------------------------------------------------------------------- repair
+
+def test_problems_go_back_to_the_model_once_and_the_revision_is_kept(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   AIMessage(content="Alpha won with 1240 votes, 55.55% of the total [T1]."),
+                   AIMessage(content="Alpha won with 1240 votes [T1]."))
+    answer = ask("Who won?", model, results=results, repair=True)
+    assert answer.text == "Alpha won with 1240 votes [T1]."
+    assert answer.unverified_numbers == []
+    assert answer.repaired and "55.55" in answer.repaired[0]
+
+
+def test_not_found_without_searching_is_sent_back_to_search(results, library):
+    model = script(AIMessage(content="NOT FOUND. Nothing about senators."),
+                   call("search_documents", query="senators per voter"),
+                   AIMessage(content='Voters "may vote for up to 12 senators" [D1].'))
+    answer = ask("How many senators can a voter pick?", model, results=results, library=library,
+                 repair=True)
+    assert answer.status == "answered" and "search_documents" in [c["tool"] for c in answer.tool_calls]
+    assert "without searching" in answer.repaired[0]
+
+
+def test_a_polite_refusal_is_asked_to_say_not_found(results):
+    model = script(AIMessage(content="I cannot predict future elections."),
+                   AIMessage(content="NOT FOUND. There are no forecasts, only results up to 2025."))
+    answer = ask("Who will win in 2028?", model, results=results, repair=True)
+    assert answer.status == "not_found" and answer.repaired
+
+
+def test_a_failed_repair_keeps_the_first_answer(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   AIMessage(content="Alpha won with 99,999 votes [T1]."))  # nothing left for the repair
+    answer = ask("Who won?", model, results=results, repair=True)
+    assert answer.text == "Alpha won with 99,999 votes [T1]." and answer.unverified_numbers == ["99999"]
+    assert answer.repaired == []
+
+
+def test_good_answers_are_not_sent_back(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   AIMessage(content="Alpha won with 1240 votes in the 2022 race [T1]."))
+    answer = ask("Who won?", model, results=results, repair=True)
+    assert answer.repaired == [] and answer.unverified_numbers == []  # 2022 is a year, not a figure
+
+
+def test_elided_quotes_are_accepted(library):
+    answer = ask("Senators?", script(call("search_documents", query="senators"),
+                                     AIMessage(content='The rules: "Each voter may vote ... 12 senators" [D1].')),
+                 library=library)
+    assert answer.quote_failures == []
+
+
+def test_winners_tally_and_leader_filter(results):
+    from workbench.tools import ResultsTools
+    tools = results
+    out = tools.winners_by_area(2022, "PRESIDENT", leader="Bravo")
+    assert set(out.data["province"]) == {"ANTIQUE"}
+    assert out.notes[0].startswith("Areas led, out of 3:")
+    assert "BRAVO led 1 areas: ANTIQUE." in out.notes[1]

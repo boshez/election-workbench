@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "122 passed". If `uv` is not installed, run
+with "130 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -213,7 +213,9 @@ which tools to call, can call several, and retries when a tool refuses a request
 | --- | --- |
 | Every tool result gets a key (T1, T2 for results, calculations and signals; D1, D2 for document excerpts) | The answer must cite keys, so each fact points to the exact call or passage it came from. |
 | Citations checked in code after the answer | A key no tool returned is flagged, and an answer with no valid key is marked "unsupported". |
-| Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. |
+| Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. Plain years (2022) are not figures and are not checked. |
+| One automatic repair round | If the checks find unknown keys, unverified numbers, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
+| Winners come with a tally | `winners_by_area` always notes how many areas each candidate led, and takes a `leader` filter, so a 40-row cut can't hide the count. |
 | Arithmetic only through `calculate`, which refuses inputs no tool returned | The model never does sums in its head, and every computed number is still traceable to the data. |
 | Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there. This catches "right answer, wrong passage". |
 | Ambiguous place names come back as a question | "Cebu", "Quezon" or "San Jose" without a province is refused with the options, and the copilot asks which one (status "clarify") instead of guessing. |
@@ -236,11 +238,16 @@ uv run python -m workbench.eval_copilot --runs 3 --pause 5    # three times, gen
 uv run python -m workbench.eval_copilot --ids r_swing,d_first_test
 ```
 
-Each answer is graded in code: status, tools called, expected numbers and phrases, cited
-source, and the copilot's own checks. It prints a score by group and saves every answer
+Each answer is graded in code: status, tools called (`a|b` in the file means either will
+do), expected numbers and phrases, cited source, and the copilot's own checks. It prints a score by group and saves every answer
 to `data/logs/eval_<time>.csv`. Run it after any change, and to compare models: the full
 set once is about 100 model calls, so on Gemini's free tier run it on its own day (or use
-the local model). Add real questions from the team as they come in.
+the local model). Add real questions from the team as they come in, so the fixes are tested on questions
+they were not made for.
+
+| Run | Model | Score | Notes |
+| --- | --- | --- | --- |
+| 8 Dec 2026 | ollama:qwen3.5:9b | 17/24 | Before the repair round, tally note and directive refusals |
 
 ### Known limits
 

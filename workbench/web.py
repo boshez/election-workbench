@@ -190,6 +190,8 @@ def show_answer(answer: copilot.CopilotAnswer, index: int | None = None, setting
     elif answer.status == "gave_up":
         st.warning("The copilot hit its step limit before finishing.")
     st.markdown(answer.text)
+    if answer.repaired:
+        st.caption("Revised once after the automatic checks found: " + " ".join(answer.repaired))
     if answer.unknown_keys:
         st.warning(f"Cites {', '.join(answer.unknown_keys)}, which no tool returned.")
     if answer.unverified_numbers:

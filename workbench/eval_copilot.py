@@ -2,7 +2,7 @@
 
 Each question in config/copilot_eval.csv says what a good answer looks like:
     expect_status   answered, not_found or clarify (several allowed, joined by |)
-    expect_tools    tools that must be called, joined by ;
+    expect_tools    tools that must be called, joined by ; (a|b means either will do)
     expect_numbers  numbers the answer must contain, joined by ; (commas optional)
     expect_all      phrases that must all appear, joined by ;
     expect_any      phrases of which at least one must appear, joined by |
@@ -64,6 +64,7 @@ class Score:
     tools: list[str] = field(default_factory=list)
     seconds: float = 0.0
     answer: str = ""
+    repaired: bool = False
 
 
 def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
@@ -74,7 +75,8 @@ def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
     statuses = _split(row.get("expect_status"), "|")
     if statuses and answer.status not in statuses:
         failed.append(f"status {answer.status}")
-    missing_tools = [t for t in _split(row.get("expect_tools"), ";") if t not in called]
+    missing_tools = [group for group in _split(row.get("expect_tools"), ";")
+                     if not any(t in called for t in _split(group, "|"))]
     if missing_tools:
         failed.append(f"tools {missing_tools}")
     found = _numbers(answer.text)
@@ -99,9 +101,9 @@ def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
     if answer.unverified_numbers:
         failed.append(f"unverified numbers {answer.unverified_numbers}")
     if answer.quote_failures:
-        failed.append(f"{len(answer.quote_failures)} quote(s) not in passage")
+        failed.append(f"quotes not in passage ({len(answer.quote_failures)})")
     return Score(row["id"], run, not failed, failed, answer.status, called, answer.seconds,
-                 answer.text)
+                 answer.text, bool(answer.repaired))
 
 
 def run_eval(rows: list[dict], ask: Callable[[str], CopilotAnswer], runs: int = 1,
@@ -151,6 +153,10 @@ def summary(scores: list[Score]) -> str:
     reasons = Counter(f.split(" ")[0] for s in scores for f in s.failed)
     if reasons:
         lines.append("Failures by kind: " + ", ".join(f"{k} {v}" for k, v in reasons.most_common()))
+    revised = [s for s in scores if s.repaired]
+    if revised:
+        lines.append(f"Revised after the automatic check: {len(revised)} answers, "
+                     f"{sum(s.passed for s in revised)} of them then passed.")
     seconds = [s.seconds for s in scores if s.seconds]
     if seconds:
         lines.append(f"Average {sum(seconds) / len(seconds):.1f}s and "
@@ -164,10 +170,11 @@ def save(scores: list[Score], model: str, out_dir: Path = OUT_DIR) -> Path:
     path = out_dir / f"eval_{stamp}.csv"
     with open(path, "w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["id", "run", "passed", "failed", "status", "tools", "seconds", "model", "answer"])
+        writer.writerow(["id", "run", "passed", "failed", "status", "tools", "seconds", "repaired",
+                         "model", "answer"])
         for s in scores:
             writer.writerow([s.id, s.run, s.passed, " | ".join(s.failed), s.status, ";".join(s.tools),
-                             s.seconds, model, s.answer])
+                             s.seconds, s.repaired, model, s.answer])
     return path
 
 
