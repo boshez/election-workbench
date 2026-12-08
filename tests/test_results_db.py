@@ -270,3 +270,20 @@ def test_scenario_swing_refuses_what_it_cannot_model(tools):
         tools.scenario_swing(2022, "PRESIDENT", gainer="Bravo", loser="Alpha", points=80)
     with pytest.raises(ToolError, match="No candidate 'ZULU'"):
         tools.scenario_swing(2022, "PRESIDENT", gainer="Zulu", loser="Alpha", points=5)
+
+
+TOWN_CALLED_CEBU = """INSERT INTO results SELECT * REPLACE ('CEBU' AS city) FROM results
+                      WHERE province = 'ANTIQUE' AND city = 'SIBALOM'"""  # Bravo led Sibalom
+
+
+def test_a_province_named_like_a_town_is_questioned_only_when_the_leaders_differ(loaded):
+    loaded.execute(TOWN_CALLED_CEBU)
+    loaded.execute("""INSERT INTO results SELECT * REPLACE ('ANTIQUE' AS city) FROM results
+                      WHERE province = 'ANTIQUE' AND city = 'SIBALOM'""")
+    tools = ResultsTools(loaded)
+    message = tools.province_reading_conflict(2022, "president", "Cebu")
+    assert message.startswith("AMBIGUOUS: CEBU could mean the province CEBU")
+    assert "province of Cebu (Ana Alpha led)" in message and "in Antique (Ben Bravo led)" in message
+    assert tools.province_reading_conflict(2022, "PRESIDENT", "Antique") is None  # Bravo led both
+    assert tools.province_reading_conflict(2022, "GOVERNOR", "Cebu") is None  # a provincial race
+    assert tools.province_reading_conflict(2022, "PRESIDENT", "Carcar") is None  # not a province

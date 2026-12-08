@@ -288,9 +288,12 @@ def build_tools(session: Session, results: ResultsTools | None, library: Library
             ("list_signals", signals.list_signals, NoArgs, "signal"),
             ("attention", signals.attention, AttentionArgs, "signal"),
         ]
+    guards = ({"contest_results": _province_guard(session, results, "national"),
+               "winners_by_area": _province_guard(session, results, "province")}
+              if results is not None else {})
     for name, method, schema, kind in specs:
         tools.append(StructuredTool.from_function(
-            _results_runner(session, name, method, kind), name=name,
+            _results_runner(session, name, method, kind, guards.get(name)), name=name,
             description=inspect.getdoc(method), args_schema=schema))
     if specs:
         tools.append(StructuredTool.from_function(
@@ -345,11 +348,35 @@ def _with_names(rows: list[dict]) -> list[dict]:
     return rows
 
 
-def _results_runner(session: Session, name: str, method, kind: str = "results"):
+_PROVINCE_WORD = re.compile(r"\bprovinc", re.IGNORECASE)
+WHOLE_PROVINCE_LEVELS = {"national", "region", "province"}  # with a province filter: one total
+
+
+def _province_guard(session: Session, results: ResultsTools, default_level: str):
+    """Before a province-wide total, check the user did mean the province: "Who led Quezon?"
+    could be Quezon City. Refuses (as AMBIGUOUS) only when the readings have different leaders
+    and no recent question in this conversation says "province"."""
+    def guard(arguments: dict) -> None:
+        province = arguments.get("province")
+        if not province or arguments.get("city"):
+            return
+        if arguments.get("level", default_level) not in WHOLE_PROVINCE_LEVELS:
+            return  # towns or districts inside the province: the province is clearly meant
+        if any(_PROVINCE_WORD.search(q) for q in session.questions[-(MEMORY_TURNS + 1):]):
+            return
+        message = results.province_reading_conflict(arguments["year"], arguments["position"], province)
+        if message:
+            raise ToolError(message)
+    return guard
+
+
+def _results_runner(session: Session, name: str, method, kind: str = "results", guard=None):
     def run(**arguments) -> str:
         arguments = _compact(arguments)
         session.start_call(name, arguments)
         try:
+            if guard is not None:
+                guard(arguments)
             result = method(**arguments)
         except ToolError as error:
             session.calls[-1]["refused"] = str(error)
@@ -441,6 +468,14 @@ _BRACKETS = re.compile(r"\[([^\]]+)\]")
 _KEY = re.compile(r"^[TD]\d+$")
 _NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
 _NOT_FOUND = re.compile(r"(?:^|\n)[\s>*_#-]*NOT FOUND", re.IGNORECASE)
+_NOT_FOUND_PROSE = re.compile(  # "The documents do not contain ...", "I couldn't find ..."
+    r"^\W*(?:(?:the|our|these|none of the)\s+)?(?:documents?|library|sources?|excerpts?|passages?|"
+    r"search results?|data(?:base)?)\b[^.?!\n]{0,60}?\b(?:do(?:es)?\s+not|don't|doesn't|did\s+not|"
+    r"didn't)\s+(?:contain|include|have|mention|say|give|state|cover|provide|show|report)\b"
+    r"|^\W*none of the (?:documents|sources|excerpts|passages)\b"
+    r"|^\W*(?:I\s+)?(?:could\s*not|couldn't|cannot|can't|did\s+not|didn't)\s+find\b"
+    r"|^\W*(?:there\s+is\s+|I\s+found\s+)?no\s+(?:information|data|figures?|mention|record)\s+"
+    r"(?:about|on|of|for)\b", re.IGNORECASE)
 _QUOTED = re.compile(r"[\"“]([^\"“”]{6,400})[\"”]\s*[,.;:]?\s*\[([^\]]+)\]")
 
 
@@ -729,13 +764,22 @@ class _Assessment:
     misattributed: list[dict] = field(default_factory=list)
 
 
+def says_not_found(text: str, known: list[str]) -> bool:
+    """NOT FOUND, or the same said in words as the first sentence ("The documents do not
+    contain ...") of an answer that cites no data result."""
+    if _NOT_FOUND.search(text):  # at the start of the reply or of any line
+        return True
+    first = re.split(r"(?<=[.!?])\s|\n", text.strip(), maxsplit=1)[0]
+    return bool(_NOT_FOUND_PROSE.search(first)) and not any(k.startswith("T") for k in known)
+
+
 def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _Assessment:
     keys = cited_keys(text)
     known = [k for k in keys if k in session.evidence]
     asked_back = any(str(c.get("refused", "")).startswith("AMBIGUOUS") for c in calls)
     if gave_up:
         status = "gave_up"
-    elif _NOT_FOUND.search(text):  # at the start of the reply or of any line
+    elif says_not_found(text, known):
         status = "not_found"
     elif known:
         status = "answered"

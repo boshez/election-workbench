@@ -10,7 +10,8 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from workbench.copilot import Conversation, Session, ask_copilot, build_tools, cited_keys, unverified_numbers
+from workbench.copilot import (Conversation, Session, ask_copilot, build_tools, cited_keys,
+                               says_not_found, unverified_numbers)
 from workbench.library import Library
 from workbench.tools import ResultsTools
 
@@ -427,3 +428,45 @@ def test_a_misattributed_number_goes_to_the_repair_round(results):
 
 def test_build_tools_is_importable_for_the_checks():
     assert callable(build_tools)
+
+
+# ------------------------------------------------- province or town of the same name
+
+def test_a_province_that_shares_a_town_name_is_asked_about_when_the_leaders_differ(loaded):
+    from tests.test_results_db import TOWN_CALLED_CEBU
+    loaded.execute(TOWN_CALLED_CEBU)
+    results = ResultsTools(loaded)
+    model = script(call("contest_results", year=2022, position="PRESIDENT", level="province", province="Cebu"),
+                   AIMessage(content="Do you mean the province of Cebu or the town of Cebu in Antique?"))
+    answer = ask("Who led Cebu in 2022?", model, results=results)
+    assert answer.status == "clarify"
+    assert answer.tool_calls[0]["refused"].startswith("AMBIGUOUS: CEBU could mean")
+
+    # Towns inside the province: the province is clearly meant, no question.
+    model = script(call("winners_by_area", year=2022, position="PRESIDENT", level="city", province="Cebu"),
+                   AIMessage(content="Ana Alpha led both towns [T1]."))
+    assert ask("Who led each town in Cebu?", model, results=results).status == "answered"
+
+
+def test_saying_province_settles_it_for_follow_ups_too(loaded):
+    from tests.test_results_db import TOWN_CALLED_CEBU
+    loaded.execute(TOWN_CALLED_CEBU)
+    results, conversation = ResultsTools(loaded), Conversation()
+    first = ask("Who led Cebu province in 2022?", script(
+        call("contest_results", year=2022, position="PRESIDENT", province="Cebu", top_n=1),
+        AIMessage(content="Ana Alpha led [T1].")), results=results, conversation=conversation)
+    assert first.status == "answered"
+    follow_up = ask("And who came second there?", script(
+        call("contest_results", year=2022, position="PRESIDENT", province="Cebu", top_n=2),
+        AIMessage(content="Ben Bravo came second [T2].")), results=results, conversation=conversation)
+    assert follow_up.status == "answered" and "refused" not in follow_up.tool_calls[0]
+
+
+def test_not_found_in_words_counts_unless_data_is_cited():
+    for text in ["The documents do not contain the sample size. Polls are compiled by hand [D1].",
+                 "I couldn't find a sample size in the documents.",
+                 "None of the documents give a sample size [D1].",
+                 "There is no information about the sample size."]:
+        assert says_not_found(text, ["D1"]), text
+    assert not says_not_found("The documents do not mention turnout, but Ana Alpha led [T1].", ["T1"])
+    assert not says_not_found("Ana Alpha led. The documents do not say why [D1].", ["D1"])

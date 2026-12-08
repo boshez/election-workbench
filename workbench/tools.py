@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import duckdb
 import pandas as pd
 
-from workbench.text import clean_text
+from workbench.text import clean_text, display_name
 
 LEVEL_COLUMNS = {
     "national": [],
@@ -197,6 +197,48 @@ class ResultsTools:
         raise ToolError(f"AMBIGUOUS: {name} could mean " + "; ".join(options) + ". Do not pick one "
                         f"and do not call another tool: reply to the user with a question such as "
                         f"\"Do you mean {' or '.join(human)}?\"")
+
+    def province_reading_conflict(self, year: int, position: str, province: str) -> str | None:
+        """"Quezon": the province, or Quezon City? Only worth asking when it changes the answer.
+
+        For a national race, returns an AMBIGUOUS message when a city or town with the
+        province's name had a different leader than the province as a whole, else None.
+        Cebu (Marcos led the province and Cebu City) passes; Quezon (Robredo led the
+        province, Marcos led Quezon City) does not.
+        """
+        name, position = clean_text(province) or "", clean_text(position) or ""
+        try:
+            scope, _ = self._scope(position)
+        except ToolError:
+            return None
+        if scope != "national":
+            return None  # a governor's race in "Quezon" can only mean the province
+        base = ("FROM results WHERE source_id = ? AND year = ? AND position = ? "
+                "AND is_geographic IS NOT FALSE")
+        params = [self.source_id, year, position, name]
+        whole = self.con.execute(
+            f"SELECT arg_max(candidate, votes) FROM (SELECT candidate, SUM(votes) AS votes {base} "
+            "AND province = ? GROUP BY 1)", params).fetchone()[0]
+        if whole is None:
+            return None
+        places = self.con.execute(
+            f"SELECT province, arg_max(candidate, votes) FROM (SELECT province, candidate, "
+            f"SUM(votes) AS votes {base} AND city = ? GROUP BY 1, 2) GROUP BY 1 ORDER BY 1",
+            params).fetchall()
+        if all(leader == whole for _, leader in places):
+            return None
+        title = name.title()
+        options = [f"the province {name} (level=province, province={name}): {whole} led"]
+        options += [f"the city or town {name} in {p} (province={p}, city={name}): {leader} led"
+                    for p, leader in places]
+        by_leader: dict[str, list[str]] = {}
+        for p, leader in places:
+            by_leader.setdefault(leader, []).append(p.title().replace("Ncr", "NCR"))
+        towns = "; ".join(f"in {', '.join(ps)} ({display_name(leader)} led)" for leader, ps in by_leader.items())
+        human = f"the province of {title} ({display_name(whole)} led) or the city or town of {title} {towns}"
+        return (f"AMBIGUOUS: {name} could mean " + "; ".join(options) + ". The leader depends on "
+                f"which, so do not pick one and do not call another tool: reply to the user with a "
+                f"question such as \"Do you mean {human}?\"")
 
     # ------------------------------------------------------------------- tools
 

@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "145 passed". If `uv` is not installed, run
+with "149 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -218,7 +218,7 @@ which tools to call, can call several, and retries when a tool refuses a request
 | Each number checked against the right name | A figure that came from Robredo's row but is written next to Marcos (or the wrong province) is flagged, in the same sentence. It catches the error the number check can't: a real number from the data, pinned on the wrong person. |
 | One automatic repair round | If the checks find unknown keys, unverified numbers, numbers on the wrong name, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
 | Document search also runs the user's own question | The model's paraphrase can miss a heading the user's words match ("tested against" finds "Decide what you are testing against"); both result lists are merged. |
-| A province that shares its name with a town says so | "Quezon" as a province gets a note under the answer naming Quezon City and the towns, in case the user meant one of those. |
+| A province that shares its name with a town is checked | "Who led Quezon?" could mean the province (Robredo) or Quezon City (Marcos). When the readings have different leaders, code refuses the province total and the copilot asks which one; when they agree (Cebu, Iloilo) it answers, with a note naming the towns. Saying "province" in the question, or earlier in the conversation, skips the question. |
 | Winners come with a tally | `winners_by_area` always notes how many areas each candidate led, and takes a `leader` filter, so a 40-row cut can't hide the count. |
 | Arithmetic only through `calculate`, which refuses inputs no tool returned | The model never does sums in its head, and every computed number is still traceable to the data. |
 | Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there. This catches "right answer, wrong passage". |
@@ -226,6 +226,7 @@ which tools to call, can call several, and retries when a tool refuses a request
 | Memory within a conversation | Earlier results stay citable and the model sees the last 3 turns, so "and in 2016?" works. |
 | Readable names | Tool rows carry `candidate_name` ("Bongbong Marcos") next to the stored form ("MARCOS, BONGBONG"). |
 | Caveats on cited results are printed under the answer by code | Notes such as "overseas posts are left out" reach the reader even when the model drops them. |
+| "Not found" said in words counts | An answer that opens with "The documents do not contain ..." and cites no data result is marked NOT FOUND, like one that says it outright. |
 | Optional router (`--router` or `WORKBENCH_ROUTER=1`) | One cheap call sorts the question (results, documents, both, out of scope) and the agent gets only the tools it needs. Off by default: turn it on if the test set says it helps. |
 | Optional fallback model (`--fallback-model` or `WORKBENCH_FALLBACK_MODEL`) | When the first model's quota runs out, the same question goes to the second. |
 | Long results cut at 40 rows; a step limit of about 11 tool calls | Keeps cost down and stops loops. |
@@ -253,6 +254,7 @@ they were not made for.
 | --- | --- | --- | --- |
 | 8 Dec 2026 | ollama:qwen3.5:9b | 17/24 | Before the repair round, tally note and directive refusals |
 | 8 Dec 2026 | ollama:qwen3.5:9b | 20/24 | With them; 5 answers revised, 4 then passed. Next: province-and-town notes, search with the user's own words |
+| 8 Dec 2026 | ollama:qwen3.5:9b | 20/24 | Same code run again: same score, but 3 of the 4 failures were other questions, so single answers flip by chance. Only `r_quezon` failed all three runs; now checked in code |
 
 ### Known limits
 
@@ -263,6 +265,9 @@ they were not made for.
 - The wrong-name check looks at the nearest name in the same sentence, so it can miss a
   number placed after a long list of names, and it checks only numbers the number check
   covers (100 or more, or decimals).
+- The province-or-town question compares leaders only. A vote count for "Cebu" is the
+  province's (with a note), since the leaders agree; and a small town far away that
+  shares a province's name, with a different leader, still triggers the question.
 - `scenario_swing` moves the same share of the vote in every area. Real swings are
   uneven, so treat it as "how close was it", not as a forecast.
 - No turnout: the results file has votes cast but no registered voters. A COMELEC voter
