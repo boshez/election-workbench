@@ -247,3 +247,26 @@ def test_tool_output_is_json_ready(tools):
     for result in [tools.list_contests(), tools.contest_results(2022, "PRESIDENT"),
                    tools.winners_by_area(2022, "GOVERNOR"), tools.candidate_history("ALPHA")]:
         json.dumps(result.to_dict())
+
+
+def test_scenario_swing_flips_areas_and_says_what_each_would_need(tools):
+    # Fixture, 2022 president: CEBU Alpha 700 / Bravo 400 / Charlie 70 (1170);
+    # ANTIQUE 180 / 340 / 15 (535); BATANGAS 300 / 200 / 40 (540).
+    result = tools.scenario_swing(2022, "PRESIDENT", gainer="Bravo", loser="Alpha", points=10)
+    rows = result.data.set_index("province")
+    assert list(rows.index[rows["flipped"]]) == ["BATANGAS"]                 # 254 v 246
+    assert rows.loc["BATANGAS", "gainer_share_after"] == pytest.approx(47.04)
+    assert rows.loc["CEBU", "swing_to_flip_pts"] == pytest.approx(12.83)     # 150 of 1170 votes
+    assert rows.loc["BATANGAS", "swing_to_flip_pts"] == pytest.approx(9.26)  # 50 of 540
+    assert pd.isna(rows.loc["ANTIQUE", "swing_to_flip_pts"])                 # Bravo already leads
+    assert result.notes[0].startswith("Uniform swing of 10 points from ALPHA, ANA to BRAVO, BEN: "
+                                      "1 area changes (BATANGAS)")
+
+
+def test_scenario_swing_refuses_what_it_cannot_model(tools):
+    with pytest.raises(ToolError, match="elects several people"):
+        tools.scenario_swing(2019, "SENATOR", gainer="Echo", loser="Delta", points=5)
+    with pytest.raises(ToolError, match="between -50 and 50"):
+        tools.scenario_swing(2022, "PRESIDENT", gainer="Bravo", loser="Alpha", points=80)
+    with pytest.raises(ToolError, match="No candidate 'ZULU'"):
+        tools.scenario_swing(2022, "PRESIDENT", gainer="Zulu", loser="Alpha", points=5)

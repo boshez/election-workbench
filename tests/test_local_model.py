@@ -49,7 +49,7 @@ def test_thinking_and_window_can_be_changed_from_the_environment(monkeypatch):
     assert model.num_ctx == 8192
 
 
-ALL_TOOLS = {"list_contests", "contest_results", "winners_by_area", "candidate_history",
+ALL_TOOLS = {"list_contests", "contest_results", "winners_by_area", "candidate_history", "scenario_swing",
              "find_areas", "candidate_swing", "list_signals", "attention", "calculate",
              "search_documents"}
 

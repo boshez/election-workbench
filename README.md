@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "134 passed". If `uv` is not installed, run
+with "145 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -203,6 +203,7 @@ which tools to call, can call several, and retries when a tool refuses a request
 | --- | --- |
 | `list_contests`, `contest_results`, `winners_by_area`, `candidate_history`, `find_areas` | The Phase 1 query tools over the results database |
 | `candidate_swing` | One candidate's share by area in two races (e.g. Robredo, 2016 VP to 2022 President), sorted by the size of the change |
+| `scenario_swing` | "What if X points moved from Marcos to Robredo?": a uniform swing applied to every area of a single-seat race, showing which areas change hands, the new tally, and the swing each area would need to flip |
 | `calculate` | Differences, sums, percent changes, shares and ratios, on numbers that already came back from a tool |
 | `list_signals`, `attention` | Daily Wikipedia pageviews by day, week or month, with the peak and any elections or outages in the range |
 | `search_documents` | The document library |
@@ -214,7 +215,8 @@ which tools to call, can call several, and retries when a tool refuses a request
 | Every tool result gets a key (T1, T2 for results, calculations and signals; D1, D2 for document excerpts) | The answer must cite keys, so each fact points to the exact call or passage it came from. |
 | Citations checked in code after the answer | A key no tool returned is flagged, and an answer with no valid key is marked "unsupported". |
 | Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. Plain years (2022) are not figures and are not checked. |
-| One automatic repair round | If the checks find unknown keys, unverified numbers, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
+| Each number checked against the right name | A figure that came from Robredo's row but is written next to Marcos (or the wrong province) is flagged, in the same sentence. It catches the error the number check can't: a real number from the data, pinned on the wrong person. |
+| One automatic repair round | If the checks find unknown keys, unverified numbers, numbers on the wrong name, misquotes, no citations at all, or NOT FOUND without searching the documents, the problems go back to the model once and the revised answer is checked again. The page says when an answer was revised. If the repair call fails, the first answer is kept. |
 | Document search also runs the user's own question | The model's paraphrase can miss a heading the user's words match ("tested against" finds "Decide what you are testing against"); both result lists are merged. |
 | A province that shares its name with a town says so | "Quezon" as a province gets a note under the answer naming Quezon City and the towns, in case the user meant one of those. |
 | Winners come with a tally | `winners_by_area` always notes how many areas each candidate led, and takes a `leader` filter, so a 40-row cut can't hide the count. |
@@ -230,9 +232,9 @@ which tools to call, can call several, and retries when a tool refuses a request
 
 ### Test set: how good is it?
 
-`config/copilot_eval.csv` holds 24 questions with known answers, taken from the database
-and the documents: results, swings, calculations, attention, documents, questions that
-should get NOT FOUND, and one that should get a "which one?" back.
+`config/copilot_eval.csv` holds 26 questions with known answers, taken from the database
+and the documents: results, swings, swing scenarios, calculations, attention, documents,
+questions that should get NOT FOUND, and one that should get a "which one?" back.
 
 ```bash
 uv run python -m workbench.eval_copilot                       # every question once
@@ -258,6 +260,13 @@ they were not made for.
   on the model copying them correctly.
 - A document citation without a quote is only noted, not failed, and a quote proves the
   words are in the passage, not that the passage supports the whole sentence.
+- The wrong-name check looks at the nearest name in the same sentence, so it can miss a
+  number placed after a long list of names, and it checks only numbers the number check
+  covers (100 or more, or decimals).
+- `scenario_swing` moves the same share of the vote in every area. Real swings are
+  uneven, so treat it as "how close was it", not as a forecast.
+- No turnout: the results file has votes cast but no registered voters. A COMELEC voter
+  count by city or province would add turnout and "what if turnout rose here" scenarios.
 - Memory keeps 3 turns; start a new conversation when changing subject.
 - Each question makes several model calls, so it costs more than a single `ask`.
 
@@ -299,9 +308,10 @@ short of memory, use `qwen3.5:4b` in both commands above.
 The same workbench in a browser, with four tabs: **Ask** (the copilot, with follow-up
 questions and live steps), **Search documents** (no AI), **Results** (look up any race to
 check a number) and **Attention** (a chart of any Wikipedia signal). Each answer has
-thumbs up and down; ratings go to `data/logs/feedback.jsonl`, and the sidebar has buttons
-to download the questions and the feedback (download them before the hosted app
-restarts, which wipes its logs). **New conversation** clears the memory.
+thumbs up and down. Every question, answer and rating is kept: in `data/logs/` on the Mac,
+or in a free online database when `WORKBENCH_LOG_DB` is set (see below), so the hosted
+page keeps them through restarts. The sidebar says where they go and has buttons to
+download them. **New conversation** clears the memory.
 
 ### On the Mac
 
@@ -316,7 +326,7 @@ password is at least 12 characters, and every visitor must type it. `Ctrl-C` sto
 
 ### Online (Streamlit Community Cloud)
 
-The hosted page runs from the private GitHub repo `boshez/election-workbench`, which holds
+The hosted page runs from the public GitHub repo `boshez/election-workbench`, which holds
 the code, `data/workbench.duckdb` and the files in `data/library/`. The search index is
 rebuilt on the host's first start. The AI model is Google's Gemini 3.5 Flash-Lite on the
 free tier (about 500 requests a day; each question uses several).
@@ -340,9 +350,23 @@ the second, which has its own quota.
 
 4. Deploy. The first start installs the packages, downloads the embedding model and
    indexes the documents, so it takes a few minutes. Then open the app and log in.
-5. Share it: an app from a private repo is private. On the app, click **Share** and invite
-   your boss's email (he signs in with Google or an emailed link), or click
-   **Make this app public** so the link plus the password is enough.
+5. Share it: send your boss the app's link and the password. The password is what keeps
+   the page closed; the code and data in the repo are public anyway.
+
+6. Keep the logs (optional, recommended). A hosted app loses its files when it restarts,
+   so give it a free database for the questions, answers and ratings:
+   - Sign up at https://console.neon.tech (free plan, no card), create a project, and copy
+     its connection string (it starts with `postgresql://` and ends with `?sslmode=require`).
+   - Add one line to the app's Secrets and save:
+
+```toml
+WORKBENCH_LOG_DB = "postgresql://...the Neon connection string..."
+```
+
+   The sidebar then shows "Logs: database at ...". If the database can't be reached, a
+   record is kept on the host instead and the answer still appears. The thumbs-down
+   answers are the best source of new test questions: download the feedback now and then
+   and add the real questions to `config/copilot_eval.csv`.
 
 To update the page, push to the repo; the app restarts with the new code. Secrets can be
 changed later in the app's settings. If an answer fails, the page says why in plain words
@@ -353,7 +377,7 @@ in the app's lower right.
 | --- | --- |
 | Free quota | Flash-Lite allows about 500 requests a day; Gemini 3.8 Flash only 20. The daily count resets at midnight Pacific time (1pm in Karachi). |
 | Better answers | `google_genai:gemini-3.8-flash` is the stronger model, but its free quota covers only a few questions a day. Linking a billing account in AI Studio lifts the limits; you then pay per use. |
-| Logs | Questions asked online are logged on the host, which is wiped when the app restarts. |
+| Logs | Without `WORKBENCH_LOG_DB`, questions asked online are logged on the host, which is wiped when the app restarts. Neon's free plan gives 1 GB per project, far more than years of questions. |
 | Results data | To refresh it, rebuild `data/workbench.duckdb` on the Mac and push it. |
 
 ### Settings

@@ -20,7 +20,7 @@ import os
 import sys
 import threading
 import time
-from datetime import date, datetime, timezone
+from datetime import date
 from pathlib import Path
 
 import streamlit as st
@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from workbench import answer as answer_mod  # noqa: E402  (after the path fix)
 from workbench import copilot, db  # noqa: E402
+from workbench.logstore import FILES, LogStore  # noqa: E402
 from workbench.library import (DEFAULT_CHUNKER, DEFAULT_EMBEDDINGS, INDEX_DIR,  # noqa: E402
                                LIBRARY_DIR, SUPPORTED, Library)
 from workbench.signal_tools import SignalTools  # noqa: E402
@@ -143,6 +144,16 @@ def library(settings: dict) -> Library | None:
     return _library(str(settings["index"]), settings["embeddings"], str(settings["library_dir"]))
 
 
+@st.cache_resource
+def _store(url: str | None, folder: str) -> LogStore:
+    return LogStore(url, Path(folder))
+
+
+def log_store() -> LogStore:
+    """Questions, answers and feedback: in WORKBENCH_LOG_DB if set, else in data/logs/."""
+    return _store(os.environ.get("WORKBENCH_LOG_DB") or None, str(copilot.LOG_PATH.parent))
+
+
 @st.cache_data(ttl=30, show_spinner=False)
 def _model_problem(spec: str) -> str | None:
     return answer_mod.model_problem(spec)
@@ -169,19 +180,11 @@ def _step_text(tool: str, arguments: dict) -> str:
     return f"{STEP_TEXT.get(tool, tool)}" + (f" ({detail})" if detail else "")
 
 
-def _feedback_path() -> Path:
-    return copilot.LOG_PATH.parent / "feedback.jsonl"
-
-
 def _save_feedback(answer: copilot.CopilotAnswer, rating: int, settings: dict) -> None:
-    path = _feedback_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "rating": "up" if rating == 1 else "down", "question": answer.question,
-              "answer": answer.text, "status": answer.status, "model": answer.model,
-              "sources": [s["label"] for s in answer.sources]}
-    with open(path, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    log_store().add("feedback", {
+        "rating": "up" if rating == 1 else "down", "question": answer.question,
+        "answer": answer.text, "status": answer.status, "model": answer.model,
+        "sources": [s["label"] for s in answer.sources]})
 
 
 def show_answer(answer: copilot.CopilotAnswer, index: int | None = None, settings: dict | None = None) -> None:
@@ -196,6 +199,9 @@ def show_answer(answer: copilot.CopilotAnswer, index: int | None = None, setting
         st.warning(f"Cites {', '.join(answer.unknown_keys)}, which no tool returned.")
     if answer.unverified_numbers:
         st.warning("These numbers appear in no tool result: " + ", ".join(answer.unverified_numbers))
+    for wrong in answer.misattributed:
+        st.warning(f"{wrong['number']} is not {wrong['said_of'].title()}'s figure: the data has it for "
+                   f"{', '.join(wrong['belongs_to'])}.")
     for failure in answer.quote_failures:
         st.warning(f"This quote is not in {', '.join(failure['keys'])}: \"{failure['quote']}\"")
     if answer.data_notes:
@@ -284,7 +290,7 @@ def ask_tab(settings: dict, results, docs, signals) -> None:
                     answer = copilot.ask_with_fallback(
                         question, [settings["model"], settings["fallback"]], answer_mod.make_model,
                         results=results, library=docs, signals=signals, conversation=memory,
-                        use_router=settings["router"], log_path=copilot.LOG_PATH)
+                        use_router=settings["router"], log_path=None)
                 except Exception as error:  # the model server stopped mid-answer, say
                     steps.update(label="Failed", state="error", expanded=False)
                     st.error(_failure_message(error))
@@ -292,6 +298,7 @@ def ask_tab(settings: dict, results, docs, signals) -> None:
                 finally:
                     memory.session.on_call = None
                 steps.update(label=f"Done in {answer.seconds}s", state="complete", expanded=False)
+            log_store().add("answer", copilot.answer_record(answer))
             show_answer(answer, len(history), settings)
     history.append(answer)
 
@@ -408,10 +415,11 @@ def main() -> None:
             for key in ("conversation", "history", "feedback_saved"):
                 st.session_state.pop(key, None)
             st.rerun()
-        for label, path in (("questions and answers", copilot.LOG_PATH), ("feedback", _feedback_path())):
-            if path.exists():
-                st.download_button(f"Download {label}", path.read_bytes(), file_name=path.name,
-                                   mime="application/jsonl", key=f"download_{path.stem}")
+        store = log_store()
+        st.caption(f"Logs: {store.describe()}")
+        for kind, label in (("answer", "questions and answers"), ("feedback", "feedback")):
+            st.download_button(f"Download {label}", lambda kind=kind: store.export(kind),
+                               file_name=FILES[kind], mime="application/jsonl", key=f"download_{kind}")
         if st.button("Lock"):
             st.session_state.clear()
             st.rerun()

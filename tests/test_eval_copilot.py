@@ -5,7 +5,7 @@ import pytest
 from workbench.copilot import CopilotAnswer
 from workbench.eval_copilot import EVAL_PATH, read_questions, run_eval, score, summary
 
-TOOLS = {"list_contests", "contest_results", "winners_by_area", "candidate_history", "find_areas",
+TOOLS = {"list_contests", "contest_results", "winners_by_area", "candidate_history", "find_areas", "scenario_swing",
          "candidate_swing", "list_signals", "attention", "calculate", "search_documents"}
 STATUSES = {"answered", "not_found", "clarify"}
 
@@ -81,3 +81,10 @@ def test_either_of_two_tools_will_do():
     row = {"id": "m_x", "question": "q", "expect_tools": "contest_results|winners_by_area;search_documents"}
     assert score(row, answer("x", tools=["winners_by_area", "search_documents"])).passed
     assert not score(row, answer("x", tools=["winners_by_area"])).passed
+
+
+def test_misattributed_numbers_fail_the_answer():
+    row = {"id": "r_x", "question": "q"}
+    wrong = answer("x", misattributed=[{"number": "1,240", "said_of": "BRAVO", "belongs_to": ["ALPHA"]}])
+    result = score(row, wrong)
+    assert not result.passed and result.failed[0].startswith("misattributed 1,240 to BRAVO")

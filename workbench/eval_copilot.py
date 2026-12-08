@@ -100,6 +100,9 @@ def score(row: dict, answer: CopilotAnswer, run: int = 1) -> Score:
         failed.append(f"unknown keys {answer.unknown_keys}")
     if answer.unverified_numbers:
         failed.append(f"unverified numbers {answer.unverified_numbers}")
+    if answer.misattributed:
+        failed.append("misattributed " + ", ".join(f"{w['number']} to {w['said_of']}"
+                                                   for w in answer.misattributed))
     if answer.quote_failures:
         failed.append(f"quotes not in passage ({len(answer.quote_failures)})")
     return Score(row["id"], run, not failed, failed, answer.status, called, answer.seconds,

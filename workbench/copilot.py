@@ -50,14 +50,15 @@ LOG_PATH = ROOT / "data" / "logs" / "copilot_log.jsonl"
 MAX_ROWS = 40           # rows per tool result the model sees
 RECURSION_LIMIT = 24    # agent steps before giving up (about 11 tool calls)
 MEMORY_TURNS = 3        # earlier question-and-answer turns the model sees again
-NAME_COLUMNS = ("candidate", "leader", "runner_up")
+NAME_COLUMNS = ("candidate", "leader", "runner_up", "leader_before", "leader_after")
 
 SYSTEM_PROMPT = """You are the copilot of an election modelling team's workbench.
 
 Tools:
 - Results tools read a database of Philippine election results: votes per candidate per city or
   municipality, 2007 to 2025. candidate_swing compares one candidate's share by area across two
-  races. Each result comes with notes on coverage and how to read it.
+  races; scenario_swing asks "what if N points moved from one candidate to another everywhere?".
+  Each result comes with notes on coverage and how to read it.
 - calculate does arithmetic (difference, sum, percent change, share, ratio) on numbers copied
   from earlier tool results.
 - list_signals and attention read daily Wikipedia pageviews: attention to people, issues and
@@ -226,6 +227,16 @@ class SwingArgs(BaseModel):
     region: str | None = Field(None, description="Only this region")
 
 
+class ScenarioArgs(BaseModel):
+    year: int = Field(description="Election year of the results to start from, e.g. 2022")
+    position: str = Field(description="A single-seat position in capitals, e.g. PRESIDENT, GOVERNOR")
+    gainer: str = Field(description="Last name of the candidate who gains, e.g. Robredo")
+    loser: str = Field(description="Last name of the candidate who loses, e.g. Marcos")
+    points: float = Field(description="Percentage points of each area's vote that move, e.g. 3")
+    level: Level = Field("province", description="Geographic level of the areas")
+    region: str | None = Field(None, description="Only this region")
+
+
 class AttentionArgs(BaseModel):
     article: str = Field(description="Article name from list_signals, e.g. Bongbong_Marcos")
     start: str | None = Field(None, description="First day, YYYY-MM-DD (default: a year before the end)")
@@ -270,6 +281,7 @@ def build_tools(session: Session, results: ResultsTools | None, library: Library
             ("candidate_history", results.candidate_history, CandidateHistoryArgs, "results"),
             ("find_areas", results.find_areas, FindAreasArgs, "results"),
             ("candidate_swing", results.candidate_swing, SwingArgs, "results"),
+            ("scenario_swing", results.scenario_swing, ScenarioArgs, "results"),
         ]
     if signals is not None and kinds & {"results", "signals"}:
         specs += [
@@ -503,6 +515,113 @@ def check_quotes(answer: str, evidence: dict[str, Evidence]) -> tuple[list[dict]
     return failures, unquoted
 
 
+# ------------------------------------------------- which name a number belongs to
+
+PERSON_FIELDS = ("candidate", "leader", "runner_up", "leader_before", "leader_after")
+PLACE_FIELDS = ("region", "province", "city", "district", "area")
+_CLAUSE = re.compile(r"(?<=[.!?;])\s+|\n+")
+
+
+def _last(name: str) -> str:
+    return str(name).split(",", 1)[0].strip().upper()
+
+
+def _row_contexts(tool: str, arguments: dict, row: dict) -> list[tuple[set, set, set]]:
+    """(numbers, people, places) groups for one result row. Columns that belong to one person
+    (leader_votes, runner_up_votes, gainer_share_after...) are grouped with that person only."""
+    places = set()
+    for field in PLACE_FIELDS:
+        if row.get(field):
+            places |= {part.strip().upper() for part in str(row[field]).split(" / ") if part.strip()}
+    for field in ("province", "city", "region"):
+        if arguments.get(field):
+            places.add(str(arguments[field]).upper())
+    owners = {"leader_": row.get("leader"), "runner_up_": row.get("runner_up"),
+              "gainer_": arguments.get("gainer"), "loser_": arguments.get("loser"),
+              "swing_to_flip_pts": arguments.get("gainer")}  # the gainer's distance to the lead
+    people = {_last(row[f]) for f in PERSON_FIELDS if row.get(f)}
+    if arguments.get("last_name"):
+        people.add(_last(arguments["last_name"]))
+    groups: dict[str, set] = {}
+    for field, value in row.items():
+        if value is None or isinstance(value, (bool, float)) and value != value \
+                or isinstance(value, bool) or field in PERSON_FIELDS + PLACE_FIELDS:
+            continue
+        owner = next((prefix for prefix in owners if field.startswith(prefix) and owners[prefix]), "")
+        groups.setdefault(owner, set()).update(_numbers(str(value)))
+    out = []
+    for owner, numbers in groups.items():
+        who = {_last(owners[owner])} if owner else people
+        out.append((numbers, who, places))
+    return out
+
+
+def misattributed_numbers(answer: str, evidence: dict[str, Evidence], question: str = "") -> list[dict]:
+    """Numbers the answer pins on a person or place whose tool row does not hold them.
+
+    Each number is paired with the nearest person and the nearest place named in the
+    same sentence (before it if any, else after it). The number must be in a row for
+    that person and that place. Numbers from documents, calculations, signals or the
+    question, and numbers in rows with no names, are not judged.
+    """
+    contexts, skip = [], _numbers(question)
+    for ev in evidence.values():
+        if ev.kind in ("document", "signal", "calculation"):
+            skip |= _numbers(ev.text)
+            continue
+        try:
+            payload = json.loads(ev.text)
+        except ValueError:
+            continue
+        for row in payload.get("rows", []):
+            contexts += _row_contexts(ev.tool, ev.arguments, row)
+    people_vocab = set().union(*(c[1] for c in contexts)) if contexts else set()
+    place_vocab = set().union(*(c[2] for c in contexts)) if contexts else set()
+    for ev in evidence.values():  # notes, with the names they mention
+        if ev.kind != "results":
+            continue
+        for note in json.loads(ev.text).get("notes", []):
+            upper = note.upper()
+            contexts.append((_numbers(note), {p for p in people_vocab if p in upper},
+                             {p for p in place_vocab if p in upper}))
+
+    def mentions(clause: str, vocab: set) -> list[tuple[int, str]]:
+        found = []
+        for name in sorted(vocab, key=len, reverse=True):
+            flags = re.IGNORECASE if len(name) > 3 else 0
+            pattern = re.escape(name if len(name) > 3 else name.title())
+            for m in re.finditer(rf"(?<![A-Za-z]){pattern}(?![A-Za-z])", clause, flags):
+                if not any(start <= m.start() < start + len(other) for start, other in found):
+                    found.append((m.start(), name))
+        return found
+
+    out, seen = [], set()
+    text = _YEAR.sub(lambda m: " " * len(m.group()), _BRACKETS.sub(lambda m: " " * len(m.group()), answer))
+    for clause in _CLAUSE.split(text):
+        people, places = mentions(clause, people_vocab), mentions(clause, place_vocab)
+        for number in _NUMBER.finditer(clause):
+            value = next(iter(_numbers(number.group())), "")
+            if not value or value in skip or ("." not in value and int(value) < 100):
+                continue
+            holders = [c for c in contexts if value in c[0]]
+            if not holders:
+                continue  # not in any result: the number check reports it
+            for kind, found in ((1, people), (2, places)):
+                if not found:
+                    continue
+                before = [f for f in found if f[0] < number.start()]
+                name = (max(before) if before else min(found))[1]
+                judged = [c for c in holders if c[kind]]
+                if not judged or any(name in c[kind] for c in judged):
+                    continue
+                owners = sorted(set().union(*(c[kind] for c in judged)))[:4]
+                key = (number.group(), name)
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"number": number.group(), "said_of": name, "belongs_to": owners})
+    return out
+
+
 def is_quota_error(error: Exception) -> bool:
     text = f"{type(error).__name__} {error}"
     return "429" in text or "RESOURCE_EXHAUSTED" in text or "rate limit" in text.lower() \
@@ -529,6 +648,7 @@ class CopilotAnswer:
     route: str | None = None
     seconds: float = 0.0
     repaired: list[str] = field(default_factory=list)  # problems sent back to the model once
+    misattributed: list[dict] = field(default_factory=list)  # numbers pinned on the wrong name
 
     def render(self, verbose: bool = False) -> str:
         lines = []
@@ -557,6 +677,9 @@ class CopilotAnswer:
             lines.append(f"Warning: these numbers appear in no tool result: {', '.join(self.unverified_numbers)}")
         for failure in self.quote_failures:
             lines.append(f"Warning: the quote \"{failure['quote']}\" is not in {', '.join(failure['keys'])}.")
+        for wrong in self.misattributed:
+            lines.append(f"Warning: {wrong['number']} is not {wrong['said_of'].title()}'s figure "
+                         f"(the data has it for {', '.join(wrong['belongs_to'])}).")
         if self.unquoted_citations:
             lines.append(f"Note: {', '.join(self.unquoted_citations)} cited without a quote to check.")
         if self.sources:
@@ -567,6 +690,11 @@ class CopilotAnswer:
             lines.append("\nNotes from the data (added by code, whatever the answer says):")
             lines.extend(f"  [{n['key']}] {n['note']}" for n in self.data_notes)
         return "\n".join(lines).strip()
+
+
+def answer_record(answer: CopilotAnswer) -> dict:
+    """What gets logged for one answer."""
+    return asdict(answer)
 
 
 def _text_of(message) -> str:
@@ -598,6 +726,7 @@ class _Assessment:
     unverified: list[str]
     quote_failures: list[dict]
     unquoted: list[str]
+    misattributed: list[dict] = field(default_factory=list)
 
 
 def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _Assessment:
@@ -614,8 +743,10 @@ def _assess(text: str, gave_up: bool, calls: list[dict], session: Session) -> _A
         status = "clarify" if asked_back and "?" in text else "unsupported"
     failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
     unverified = [] if status == "clarify" else unverified_numbers(text, session.allowed_text())
+    misattributed = ([] if status == "clarify" else misattributed_numbers(
+        text, session.evidence, session.questions[-1] if session.questions else ""))
     return _Assessment(status, keys, known, [k for k in keys if k not in session.evidence],
-                       unverified, failures, unquoted)
+                       unverified, failures, unquoted, misattributed)
 
 
 def _problems(check: _Assessment, calls: list[dict], can_search: bool) -> list[str]:
@@ -630,6 +761,10 @@ def _problems(check: _Assessment, calls: list[dict], can_search: bool) -> list[s
     for failure in check.quote_failures:
         out.append(f"The quote \"{failure['quote']}\" is not in {', '.join(failure['keys'])}. "
                    "Quote the passage word for word.")
+    for wrong in check.misattributed:
+        out.append(f"{wrong['number']} is not {wrong['said_of'].title()}'s figure in the tool results "
+                   f"(it goes with {', '.join(wrong['belongs_to'])}). Pair each number with the right "
+                   "name and place.")
     if check.status == "unsupported":
         out.append("It cites no tool result. If the tools answered the question, cite their keys; "
                    "if they did not, start your reply with NOT FOUND and say why.")
@@ -712,10 +847,10 @@ def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
         data_notes=[{"key": k, "note": n} for k in check.known for n in session.evidence[k].notes],
         quote_failures=check.quote_failures, unquoted_citations=check.unquoted,
         turn=conversation.turns, route=route, seconds=round(time.perf_counter() - started, 1),
-        repaired=repaired)
+        repaired=repaired, misattributed=check.misattributed)
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **asdict(answer)}
+        record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **answer_record(answer)}
         with open(log_path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
     return answer

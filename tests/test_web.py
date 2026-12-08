@@ -246,3 +246,19 @@ def test_attention_tab_charts_a_signal(env, monkeypatch):
     at = opened()
     captions = [c.value for c in at.tabs[3].caption]
     assert any(c.startswith("Peak") for c in captions)
+
+
+def test_answers_and_feedback_go_to_the_log_database_when_set(env, monkeypatch):
+    from workbench.logstore import LogStore
+    url = f"sqlite:///{env / 'logs.db'}"
+    monkeypatch.setenv("WORKBENCH_LOG_DB", url)
+    monkeypatch.setattr(answer_mod, "make_model", _script(
+        [call("contest_results", year=2022, position="PRESIDENT", top_n=1),
+         AIMessage(content="Ana Alpha led [T1].")]))
+    at = opened()
+    at.chat_input[0].set_value("Who led in 2022?").run()
+    at.feedback[0].set_value(0).run()
+    store = LogStore(url, env / "unused")
+    assert store.count("answer") == 1 and store.count("feedback") == 1
+    assert not (env / "copilot_log.jsonl").exists()
+    assert any("database" in c.value for c in at.sidebar.caption)

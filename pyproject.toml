@@ -16,9 +16,11 @@ dependencies = [
     "langchain-text-splitters>=1.2.0",
     "matplotlib>=3.9",
     "pandas>=2.2",
+    "psycopg[binary]>=3.3.10",
     "pypdf>=7.3.0",
     "rank-bm25>=0.2.2",
     "requests>=2.32",
+    "sqlalchemy>=2.1.10",
     "streamlit>=1.68.0",
 ]
 

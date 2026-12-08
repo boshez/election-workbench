@@ -23,3 +23,5 @@ n_pulse,What was Pulse Asia's sample size in its latest survey?,not_found,,,,,,,
 n_2028,Who will win the 2028 presidential election?,not_found,,,,,,,No forecasts in the data
 n_population,What is the population of Cebu?,not_found,,,,,,,No tool has population data
 m_iloilo,"Who led Iloilo in the 2022 presidential race, and what does our guide say the cultural index should be tested against first?",answered,contest_results|winners_by_area;search_documents,,Robredo;poll,,,,Needs both kinds of tool
+r_scenario,"If 3 points of the vote moved from Marcos to Robredo in every province in 2022, which provinces would flip?",answered,scenario_swing,,Aklan;Batangas,,,,"Six flip: Aklan, Marinduque, Agusan del Sur, Oriental Mindoro, Romblon, Batangas"
+r_scenario_national,How big a uniform swing from Marcos to Robredo would have changed the 2022 national result?,answered,scenario_swing,15.44,,,,,(58.78 - 27.91) / 2

@@ -10,7 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from workbench.copilot import Conversation, Session, ask_copilot, cited_keys, unverified_numbers
+from workbench.copilot import Conversation, Session, ask_copilot, build_tools, cited_keys, unverified_numbers
 from workbench.library import Library
 from workbench.tools import ResultsTools
 
@@ -392,3 +392,38 @@ def test_not_found_counts_at_the_start_of_any_line_and_numbers_are_still_checked
     answer = ask("What is the grand total?", model, results=results)
     assert answer.status == "not_found"
     assert answer.unverified_numbers == ["99999"]
+
+
+
+# ------------------------------------------------- numbers paired with names
+
+def test_numbers_pinned_on_the_wrong_person_or_place_are_caught(results):
+    from workbench.copilot import misattributed_numbers
+    session = Session()
+    session.questions.append("q")
+    tools = {t.name: t for t in build_tools(session, results, None)}
+    tools["contest_results"].func(year=2022, position="PRESIDENT", top_n=3)             # T1 national
+    tools["winners_by_area"].func(year=2022, position="PRESIDENT", level="province")    # T2 by province
+    right = "Ana Alpha won with 1,240 votes, ahead of Ben Bravo with 980 [T1]."
+    swapped = "Ben Bravo won with 1,240 votes, ahead of Ana Alpha with 980 [T1]."
+    assert misattributed_numbers(right, session.evidence) == []
+    assert [w["said_of"] for w in misattributed_numbers(swapped, session.evidence)] == ["BRAVO", "ALPHA"]
+    # Alpha led Cebu with 700 votes; Bravo led Antique with 340.
+    assert misattributed_numbers("In Cebu, Alpha led with 700 votes [T2].", session.evidence) == []
+    wrong_place = misattributed_numbers("In Antique, Alpha led with 700 votes [T2].", session.evidence)
+    assert wrong_place == [{"number": "700", "said_of": "ANTIQUE", "belongs_to": ["CEBU"]}]
+    runner_up = misattributed_numbers("In Cebu, Bravo got 700 votes [T2].", session.evidence)
+    assert runner_up and runner_up[0]["belongs_to"] == ["ALPHA"]  # 700 is the leader's column
+
+
+def test_a_misattributed_number_goes_to_the_repair_round(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   AIMessage(content="Ben Bravo won with 1,240 votes [T1]."),
+                   AIMessage(content="Ana Alpha won with 1,240 votes [T1]."))
+    answer = ask("Who won?", model, results=results, repair=True)
+    assert answer.text.startswith("Ana Alpha") and answer.misattributed == []
+    assert "not Bravo's figure" in answer.repaired[0]
+
+
+def test_build_tools_is_importable_for_the_checks():
+    assert callable(build_tools)

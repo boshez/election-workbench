@@ -440,6 +440,92 @@ class ResultsTools:
                 "level": level, "region": region}
         return ToolResult("candidate_swing", args, frame, notes, self._provenance())
 
+    def _one_candidate(self, frame: pd.DataFrame, last_name: str, year: int, position: str) -> str:
+        last = clean_text(last_name) or ""
+        names = sorted(frame.loc[frame["candidate"].str.startswith(f"{last},"), "candidate"].unique())
+        if not names:
+            top = frame.groupby("candidate")["votes"].sum().sort_values(ascending=False).head(8)
+            raise ToolError(f"No candidate {last!r} in the {year} {position} race. "
+                            f"Leading candidates there: {list(top.index)}")
+        if len(names) > 1:
+            raise ToolError(f"Several candidates match {last!r} in the {year} {position} race: {names}.")
+        return names[0]
+
+    def scenario_swing(self, year: int, position: str, gainer: str, loser: str, points: float,
+                       level: str = "province", region: str | None = None) -> ToolResult:
+        """What if `points` percentage points of the vote moved from one candidate to another in
+        every area? A uniform-swing scenario on past results.
+
+        gainer and loser are last names. In each area the swing moves points% of that area's
+        votes from the loser to the gainer (never more than the loser had); everyone else is
+        unchanged. Rows show the leader before and after, and swing_to_flip_pts: the swing
+        the gainer would need to lead that area. Flipped areas come first, then the closest.
+        """
+        position = clean_text(position) or ""
+        self._require_contest(year, position)
+        if self._scope(position)[1] != "no":
+            raise ToolError(f"{position} elects several people, so a single leader per area "
+                            "does not apply. Use contest_results instead.")
+        if not -50 <= points <= 50:
+            raise ToolError("points must be between -50 and 50.")
+        frame, group, notes = self._aggregate(year, position, level, region, None, None)
+        gain = self._one_candidate(frame, gainer, year, position)
+        lose = self._one_candidate(frame, loser, year, position)
+        if gain == lose:
+            raise ToolError("gainer and loser must be different candidates.")
+        keys = group or ["_all"]
+        if not group:
+            frame["_all"] = "NATIONAL"
+
+        rows = []
+        for area, votes in frame.groupby(keys, dropna=False):
+            area = area if isinstance(area, tuple) else (area,)
+            by_name = votes.set_index("candidate")["votes"].astype(float)
+            total = float(votes["race_total_votes"].iloc[0])
+            g, l = by_name.get(gain, 0.0), by_name.get(lose, 0.0)
+            shift = points / 100 * total
+            shift = min(shift, l) if shift >= 0 else -min(-shift, g)
+            after = by_name.copy()
+            after[gain], after[lose] = g + shift, l - shift
+            others = by_name.drop([n for n in (gain, lose) if n in by_name.index])
+            best_other = float(others.max()) if len(others) else 0.0
+            needed = max(best_other - g, (l - g) / 2)  # votes the gainer must take to lead
+            to_flip = None if needed < 0 or total == 0 else (
+                round(100 * needed / total + 0.005, 2) if needed < l else float("nan"))
+            share = (lambda v: round(100 * v / total, 2)) if total else (lambda v: None)
+            rows.append({**dict(zip(keys, area)),
+                         "leader_before": by_name.idxmax(), "leader_after": after.idxmax(),
+                         "gainer_share_before": share(g), "gainer_share_after": share(g + shift),
+                         "loser_share_before": share(l), "loser_share_after": share(l - shift),
+                         "swing_to_flip_pts": to_flip})
+        out = pd.DataFrame(rows)
+        out["flipped"] = out["leader_before"] != out["leader_after"]
+        out = (out.sort_values(["flipped", "swing_to_flip_pts"], ascending=[False, True], na_position="last")
+               .reset_index(drop=True))
+        if not group:
+            out = out.drop(columns="_all")
+
+        direction = f"from {lose} to {gain}" if points >= 0 else f"from {gain} to {lose}"
+        flipped = out[out["flipped"]]
+        where = (", ".join(flipped[group[-1]].astype(str)) if group else "the national result") or "none"
+        changed = (f"{len(flipped)} {'area changes' if len(flipped) == 1 else 'areas change'}" if group
+                   else ("the national leader changes" if len(flipped) else "no change of national leader"))
+        notes = [f"Uniform swing of {abs(points)} points {direction}: {changed} ({where})."] + notes
+        if group:
+            before = out["leader_before"].value_counts()
+            after = out["leader_after"].value_counts()
+            notes.append("Areas led before: " + "; ".join(f"{n} {c}" for n, c in before.items())
+                         + ". After: " + "; ".join(f"{n} {c}" for n, c in after.items()) + ".")
+            nearest = out[(~out["flipped"]) & out["swing_to_flip_pts"].notna()].head(5)
+            if len(nearest):
+                notes.append(f"Closest areas {gain} does not yet lead: " + "; ".join(
+                    f"{r[group[-1]]} at {r['swing_to_flip_pts']} points" for _, r in nearest.iterrows()) + ".")
+        notes.append("Uniform swing assumes every area moves by the same points. Real swings vary a "
+                     "lot from area to area (see candidate_swing), so treat this as a what-if.")
+        args = {"year": year, "position": position, "gainer": gainer, "loser": loser,
+                "points": points, "level": level, "region": region}
+        return ToolResult("scenario_swing", args, out, notes, self._provenance())
+
     def find_areas(self, query: str, year: int | None = None) -> ToolResult:
         """Find region, province and city names that contain the query text.
 
