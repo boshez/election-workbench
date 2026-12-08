@@ -150,17 +150,39 @@ def test_city_level_keeps_same_named_cities_apart(tools):
     assert san_jose.loc["BATANGAS", "candidate"] == "ALPHA, ANA"
 
 
-def test_city_named_like_its_province_gets_a_warning_note(loaded):
+def test_place_names_that_could_mean_several_places_are_sent_back_as_a_question(loaded):
     # The real source names Cebu City just "CEBU", inside province CEBU. Make the same case here.
     loaded.execute("""INSERT INTO results SELECT * REPLACE ('ANTIQUE' AS city) FROM results
                       WHERE province = 'ANTIQUE' AND city = 'SIBALOM'""")
     tools = ResultsTools(loaded)
-    notes = tools.contest_results(2022, "PRESIDENT", level="city", city="Antique").notes
-    assert any("ANTIQUE is also a province" in n for n in notes)
-    plain = tools.contest_results(2022, "PRESIDENT", level="city", city="Carcar").notes
-    assert not any("also a province" in n for n in plain)
-    chosen = tools.contest_results(2022, "PRESIDENT", level="city", province="Antique", city="Antique").notes
-    assert not any("also a province" in n for n in chosen)  # both given: the choice was explicit
+    with pytest.raises(ToolError, match="AMBIGUOUS: ANTIQUE could mean the province ANTIQUE"):
+        tools.contest_results(2022, "PRESIDENT", level="city", city="Antique")
+    with pytest.raises(ToolError, match="SAN JOSE in ANTIQUE .* SAN JOSE in BATANGAS"):
+        tools.contest_results(2022, "PRESIDENT", level="city", city="San Jose")
+    named = tools.contest_results(2022, "PRESIDENT", level="city", province="Antique", city="Antique")
+    assert set(named.data["city"]) == {"ANTIQUE"}  # both given: the choice was explicit
+    assert len(tools.contest_results(2022, "PRESIDENT", level="city", city="Carcar").data) == 3
+
+
+def test_candidate_swing_compares_shares_by_area(loaded):
+    # Make ALPHA, ANA also the 2019 senate candidate (in DELTA's place), then compare.
+    loaded.execute("UPDATE results SET candidate = 'ALPHA, ANA', last_name = 'ALPHA' "
+                   "WHERE year = 2019 AND candidate = 'DELTA, DINA'")
+    swing = ResultsTools(loaded).candidate_swing("Alpha", 2019, "SENATOR", 2022, "PRESIDENT")
+    cebu = swing.data.set_index("province").loc["CEBU"]
+    assert (cebu["votes_a"], cebu["votes_b"]) == (550, 700)           # 400+150 and 500+200
+    assert cebu["share_a"] == pytest.approx(36.67) and cebu["share_b"] == pytest.approx(59.83)
+    assert cebu["change_pts"] == pytest.approx(23.16)
+    assert list(swing.data["change_pts"].abs()) == sorted(swing.data["change_pts"].abs(), reverse=True)
+    assert any("different races" in n for n in swing.notes)
+    assert any(n.startswith("Largest rise:") for n in swing.notes)
+
+
+def test_candidate_swing_refuses_unknown_and_unclear_names(tools):
+    with pytest.raises(ToolError, match="No candidate 'NOBODY'"):
+        tools.candidate_swing("Nobody", 2022, "PRESIDENT", 2019, "SENATOR")
+    with pytest.raises(ToolError, match="decided at province level"):
+        tools.candidate_swing("Golf", 2022, "GOVERNOR", 2022, "GOVERNOR", level="national")
 
 
 def test_local_races_cannot_be_added_up_nationally(tools):

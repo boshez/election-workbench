@@ -129,13 +129,8 @@ class ResultsTools:
                 where.append(f"{column} = ?")
                 params.append(clean_text(value))
                 notes.append(f"Filtered to {column} = {clean_text(value)}.")
-        if city and not province and self.con.execute(
-                "SELECT 1 FROM results WHERE source_id = ? AND year = ? AND province = ? LIMIT 1",
-                [self.source_id, year, clean_text(city)]).fetchone():
-            name = clean_text(city)
-            notes.append(f"{name} is also a province. These rows are only the city or town named "
-                         f"{name} (check the province column: several places can share the name). "
-                         f"For the whole province, use level=province with province={name}.")
+        if city and not province:
+            self._refuse_ambiguous_city(year, position, clean_text(city) or "")
         whole_country = level == "national" and not any(filters.values())
         if whole_country:
             notes.append("National totals include overseas and absentee posts.")
@@ -170,6 +165,23 @@ class ResultsTools:
         if (frame["race_total_votes"] == 0).any():
             notes.append("Some areas have zero recorded votes; their shares are empty.")
         return frame, group, notes
+
+    def _refuse_ambiguous_city(self, year: int, position: str, name: str) -> None:
+        """A city name that is also a province, or names towns in several provinces, is a guess
+        waiting to happen ("Cebu", "Quezon", "San Jose"): refuse and list the choices."""
+        provinces = [r[0] for r in self.con.execute(
+            "SELECT DISTINCT province FROM results WHERE source_id = ? AND year = ? AND position = ? "
+            "AND city = ? AND is_geographic IS NOT FALSE ORDER BY 1",
+            [self.source_id, year, position, name]).fetchall()]
+        is_province = self.con.execute(
+            "SELECT 1 FROM results WHERE source_id = ? AND year = ? AND province = ? LIMIT 1",
+            [self.source_id, year, name]).fetchone() is not None
+        if not is_province and len(provinces) <= 1:
+            return
+        options = ([f"the province {name} (level=province, province={name})"] if is_province else [])
+        options += [f"the city or town {name} in {p} (province={p}, city={name})" for p in provinces]
+        raise ToolError(f"AMBIGUOUS: {name} could mean " + "; ".join(options)
+                        + ". Ask the user which one they mean, unless the question already says.")
 
     # ------------------------------------------------------------------- tools
 
@@ -340,6 +352,65 @@ class ResultsTools:
         return frame[["year", "position", "candidate", "area", "votes", "share_pct", "rank",
                       "candidates_in_race"]].astype({"votes": "int64", "rank": "int64",
                                                      "candidates_in_race": "int64"})
+
+    def candidate_swing(self, last_name: str, year_a: int, position_a: str, year_b: int,
+                        position_b: str, level: str = "province", first_name: str | None = None,
+                        region: str | None = None) -> ToolResult:
+        """How one candidate's share of the vote changed, area by area, between two races.
+
+        Give the candidate's last name (plus the start of the first name if several people
+        share it) and two races, e.g. 2016 VICE PRESIDENT then 2022 PRESIDENT. share_a and
+        share_b are the candidate's share of each area's votes in race A and race B;
+        change_pts is share_b minus share_a in percentage points. Rows are sorted by the
+        size of the change, biggest first.
+        """
+        last = clean_text(last_name) or ""
+        first = clean_text(first_name) if first_name else None
+        sides, notes = [], []
+        for tag, year, position in (("a", year_a, position_a), ("b", year_b, position_b)):
+            frame, group, race_notes = self._aggregate(year, position, level, region, None, None)
+            notes += [n for n in race_notes if n not in notes and not n.startswith("This race fills")]
+            match = frame["candidate"].str.startswith(f"{last},")
+            if first:
+                match &= frame["candidate"].str.contains(f", {first}", regex=False)
+            names = sorted(frame.loc[match, "candidate"].unique())
+            position = clean_text(position)
+            if not names:
+                top = frame.sort_values("votes", ascending=False)["candidate"].drop_duplicates().head(8)
+                raise ToolError(f"No candidate {last!r} in the {year} {position} race. "
+                                f"Leading candidates there: {list(top)}")
+            if len(names) > 1:
+                raise ToolError(f"Several candidates match {last!r} in the {year} {position} race: "
+                                f"{names}. Add first_name.")
+            notes.append(f"Race {tag.upper()}: {year} {position}, candidate {names[0]}.")
+            side = frame.loc[match, [*group, "votes", "share_pct", "rank"]]
+            sides.append(side.rename(columns={"votes": f"votes_{tag}", "share_pct": f"share_{tag}",
+                                              "rank": f"rank_{tag}"}))
+        if group:
+            frame = sides[0].merge(sides[1], on=group, how="outer")
+        else:
+            frame = pd.concat([sides[0].reset_index(drop=True), sides[1].reset_index(drop=True)], axis=1)
+        frame["change_pts"] = (frame["share_b"] - frame["share_a"]).round(2)
+        frame = (frame.assign(_size=frame["change_pts"].abs())
+                 .sort_values("_size", ascending=False, na_position="last").drop(columns="_size")
+                 .reset_index(drop=True))
+        if clean_text(position_a) != clean_text(position_b):
+            notes.append("These are different races, so the change compares the candidate's standing "
+                         "in each, not like-for-like contests.")
+        only_one = frame[frame["change_pts"].isna()]
+        if len(only_one) and group:
+            names = only_one[group[-1]].astype(str).tolist()
+            notes.append(f"{len(only_one)} areas appear in only one race (new or renamed areas): "
+                         f"{names[:10]}")
+        moved = frame.dropna(subset=["change_pts"])
+        if group and len(moved) > 1:
+            up, down = moved.loc[moved["change_pts"].idxmax()], moved.loc[moved["change_pts"].idxmin()]
+            notes.append(f"Largest rise: {up[group[-1]]} ({up['change_pts']:+.2f} points); "
+                         f"largest fall: {down[group[-1]]} ({down['change_pts']:+.2f} points).")
+        args = {"last_name": last_name, "first_name": first_name, "year_a": year_a,
+                "position_a": position_a, "year_b": year_b, "position_b": position_b,
+                "level": level, "region": region}
+        return ToolResult("candidate_swing", args, frame, notes, self._provenance())
 
     def find_areas(self, query: str, year: int | None = None) -> ToolResult:
         """Find region, province and city names that contain the query text.

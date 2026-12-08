@@ -49,12 +49,44 @@ def test_thinking_and_window_can_be_changed_from_the_environment(monkeypatch):
     assert model.num_ctx == 8192
 
 
-def test_local_model_accepts_the_copilot_tools(loaded):
-    """The six tool schemas convert for Ollama and the agent graph builds."""
+ALL_TOOLS = {"list_contests", "contest_results", "winners_by_area", "candidate_history",
+             "find_areas", "candidate_swing", "list_signals", "attention", "calculate",
+             "search_documents"}
+
+
+def _all_tools(loaded):
+    from workbench.signal_tools import SignalTools
+    from workbench import db
+    db.load_pageviews(loaded, _pageviews_file(loaded))
     library = SimpleNamespace(search=lambda *a, **k: [])
-    tools = build_tools(Session(), ResultsTools(loaded), library)
-    assert len(tools) == 6
+    return build_tools(Session(), ResultsTools(loaded), library, SignalTools(loaded))
+
+
+def _pageviews_file(loaded):
+    import tempfile
+    import pandas as pd
+    path = tempfile.NamedTemporaryFile(suffix=".csv", delete=False).name
+    pd.DataFrame({"date": ["2022-05-08", "2022-05-09"], "project": "en.wikipedia",
+                  "article": "Alpha_Ana", "country": "PH", "sub_index": "attention",
+                  "views": [10, 20], "pulled_at": "2026-12-08T00:00:00Z"}).to_csv(path, index=False)
+    return path
+
+
+def test_local_model_accepts_the_copilot_tools(loaded):
+    """Every tool schema converts for Ollama and the agent graph builds."""
+    tools = _all_tools(loaded)
+    assert {t.name for t in tools} == ALL_TOOLS
     agent = create_agent(make_model(LOCAL_MODEL), tools, system_prompt=SYSTEM_PROMPT)
+    assert agent is not None
+
+
+def test_gemini_accepts_the_copilot_tools(loaded, monkeypatch):
+    """Same for Gemini, including list_signals, which takes no arguments."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    tools = _all_tools(loaded)
+    bound = make_model(CLOUD_MODEL).bind_tools(tools)
+    assert bound is not None
+    agent = create_agent(make_model(CLOUD_MODEL), tools, system_prompt=SYSTEM_PROMPT)
     assert agent is not None
 
 

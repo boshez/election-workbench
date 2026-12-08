@@ -10,7 +10,7 @@ import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 
-from workbench.copilot import ask_copilot, cited_keys, unverified_numbers
+from workbench.copilot import Conversation, Session, ask_copilot, cited_keys, unverified_numbers
 from workbench.library import Library
 from workbench.tools import ResultsTools
 
@@ -185,3 +185,112 @@ def test_long_results_are_cut_with_instructions(results, monkeypatch):
     payload = json.loads(seen.split("\n", 1)[1])
     assert payload["truncated"] and len(payload["rows"]) == 2
     assert payload["notes"][0].startswith("Only the first 2 of 15 rows are shown")
+
+
+# ------------------------------------------------------------- new behaviour
+
+def test_calculate_works_on_tool_numbers_and_its_result_is_checkable(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   call("calculate", operation="difference", values=[1240, 980],
+                        labels=["ALPHA", "BRAVO"]),
+                   AIMessage(content="Ana Alpha led Ben Bravo by 260 votes [T2], 1240 to 980 [T1]."))
+    answer = ask("By how much did Alpha lead?", model, results=results)
+    assert answer.status == "answered" and answer.unverified_numbers == []
+    assert {s["kind"] for s in answer.sources} == {"results", "calculation"}
+    assert any("ALPHA = 1,240" in s["label"] for s in answer.sources)
+
+
+def test_calculate_refuses_numbers_no_tool_returned(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+                   call("calculate", operation="difference", values=[1240, 999]),
+                   AIMessage(content="Alpha had 1240 votes [T1]."))
+    answer = ask("By how much did Alpha lead?", model, results=results)
+    refused = [c for c in answer.tool_calls if c["tool"] == "calculate"][0]
+    assert "999" in refused["refused"] and "no tool result" in refused["refused"]
+
+
+def test_follow_up_questions_reuse_earlier_results(results):
+    conversation = Conversation()
+    first = ask("Who led in 2022?", script(call("contest_results", year=2022, position="PRESIDENT"),
+                                           AIMessage(content="ALPHA, ANA led with 1240 votes [T1].")),
+                results=results, conversation=conversation)
+    second = ask("And how many did Bravo get?",
+                 script(AIMessage(content="Ben Bravo got 980 votes [T1].")),
+                 results=results, conversation=conversation)
+    assert first.turn == 1 and second.turn == 2
+    assert second.status == "answered" and second.sources[0]["key"] == "T1"
+    assert second.unverified_numbers == [] and second.tool_calls == [] and second.uncited == []
+    assert len(conversation.recent()) == len(conversation.messages)
+
+
+def test_memory_keeps_only_the_last_turns():
+    from langchain_core.messages import HumanMessage
+    conversation = Conversation()
+    conversation.messages = [HumanMessage(f"q{i}") if i % 2 == 0 else AIMessage(f"a{i}")
+                             for i in range(10)]  # five turns
+    kept = conversation.recent(keep_turns=2)
+    assert [m.content for m in kept] == ["q6", "a7", "q8", "a9"]
+
+
+def test_quotes_before_document_keys_are_checked(library):
+    def run(text):
+        return ask("Senators?", script(call("search_documents", query="how many senators"),
+                                       AIMessage(content=text)), library=library)
+    good = run('Voters "may vote for up to 12 senators" [D1].')
+    assert good.quote_failures == [] and good.unquoted_citations == []
+    bad = run('Voters "may vote for up to 15 senators" [D1].')
+    assert bad.quote_failures == [{"keys": ["D1"], "quote": "may vote for up to 15 senators"}]
+    bare = run("Voters may pick up to 12 senators [D1].")
+    assert bare.unquoted_citations == ["D1"]
+
+
+def test_an_ambiguous_place_turns_into_a_question(results):
+    model = script(call("contest_results", year=2022, position="PRESIDENT", level="city", city="San Jose"),
+                   AIMessage(content="Which San Jose do you mean: the one in Antique or in Batangas?"))
+    answer = ask("Who won San Jose in 2022?", model, results=results)
+    assert answer.status == "clarify"
+    assert answer.tool_calls[0]["refused"].startswith("AMBIGUOUS")
+    assert "WARNING" not in answer.render()
+
+
+def test_router_answers_out_of_scope_questions_without_tools(results):
+    answer = ask("What's the weather in Manila?", script(AIMessage(content="out_of_scope")),
+                 results=results, use_router=True)
+    assert answer.status == "not_found" and answer.route == "out_of_scope"
+    assert answer.tool_calls == []
+
+
+def test_router_narrows_the_tools(results, library):
+    model = script(AIMessage(content="documents"),
+                   call("search_documents", query="senators"),
+                   AIMessage(content='Up to "12 senators" [D1].'))
+    answer = ask("How many senators can a voter pick?", model, results=results, library=library,
+                 use_router=True)
+    assert answer.route == "documents" and answer.status == "answered"
+
+
+class QuotaModel(GenericFakeChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, *args, **kwargs):
+        raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+
+def test_a_model_out_of_quota_hands_over_to_the_fallback(results):
+    from workbench.copilot import ask_with_fallback
+    models = {"first": QuotaModel(messages=iter([])),
+              "second": script(call("list_contests"), AIMessage(content="Data from 2019 to 2025 [T1]."))}
+    answer = ask_with_fallback("What is loaded?", ["first", "second"], models.get,
+                               results=results, log_path=None)
+    assert answer.model == "second" and answer.status == "answered"
+
+
+def test_tool_rows_carry_readable_names_and_progress_is_reported(results):
+    seen = []
+    conversation = Conversation(session=Session(on_call=lambda tool, args: seen.append(tool)))
+    ask("Who led?", script(call("contest_results", year=2022, position="PRESIDENT", top_n=1),
+                          AIMessage(content="Ana Alpha led [T1].")),
+        results=results, conversation=conversation)
+    assert seen == ["contest_results"]
+    assert '"candidate_name": "Ana Alpha"' in conversation.session.evidence["T1"].text

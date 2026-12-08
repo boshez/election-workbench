@@ -6,6 +6,9 @@ Run from the project folder:
 Re-run only the checks (after editing config/official_totals.csv, say):
     uv run python -m workbench.build_db --check-only
 
+Add or replace the Wikipedia pageviews (the attention signal) without touching results:
+    uv run python -m workbench.build_db --pageviews data/raw/pageviews_<timestamp>.csv
+
 Writes:
     data/workbench.duckdb
     outputs/validation/checks.csv, coverage.csv, official_totals.csv
@@ -34,6 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-id", help="default: <adapter>:<file name without extensions>")
     parser.add_argument("--check-only", action="store_true",
                         help="skip loading; re-run the checks on what is already loaded")
+    parser.add_argument("--pageviews", type=Path, help="pageviews file to load (then stop)")
     parser.add_argument("--db", type=Path, default=db.DEFAULT_DB)
     parser.add_argument("--scope", type=Path, default=ROOT / "config" / "position_scope.csv")
     parser.add_argument("--official", type=Path, default=ROOT / "config" / "official_totals.csv")
@@ -43,6 +47,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     con = db.connect(args.db)
+    if args.pageviews:
+        rows = db.load_pageviews(con, args.pageviews)
+        print(f"Loaded {rows:,} pageview rows from {args.pageviews.name} into {args.db}")
+        con.close()
+        return 0
     db.load_position_scope(con, args.scope)
 
     if args.check_only:

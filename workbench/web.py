@@ -18,10 +18,13 @@ import hmac
 import json
 import os
 import sys
+import threading
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
 # `streamlit run workbench/web.py` puts workbench/ on the path, not the project folder.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,6 +33,7 @@ from workbench import answer as answer_mod  # noqa: E402  (after the path fix)
 from workbench import copilot, db  # noqa: E402
 from workbench.library import (DEFAULT_CHUNKER, DEFAULT_EMBEDDINGS, INDEX_DIR,  # noqa: E402
                                LIBRARY_DIR, SUPPORTED, Library)
+from workbench.signal_tools import SignalTools  # noqa: E402
 from workbench.tools import LEVEL_COLUMNS, ResultsTools, ToolError  # noqa: E402
 
 MIN_PASSWORD = 12
@@ -45,6 +49,8 @@ def _settings() -> dict:
         "library_dir": Path(os.environ.get("WORKBENCH_LIBRARY_DIR", LIBRARY_DIR)),
         "embeddings": os.environ.get("WORKBENCH_EMBEDDINGS", DEFAULT_EMBEDDINGS),
         "model": os.environ.get("WORKBENCH_MODEL", answer_mod.DEFAULT_MODEL),
+        "fallback": os.environ.get("WORKBENCH_FALLBACK_MODEL") or None,
+        "router": os.environ.get("WORKBENCH_ROUTER", "").strip().lower() in {"1", "true", "yes", "on"},
     }
 
 
@@ -111,18 +117,24 @@ def _has_documents(folder: Path) -> bool:
     return folder.is_dir() and any(p.suffix.lower() in SUPPORTED for p in folder.iterdir())
 
 
-def results_tools(settings: dict) -> ResultsTools | None:
-    """One cursor per browser session: a DuckDB connection is not safe to share across threads."""
+def data_tools(settings: dict) -> tuple[ResultsTools | None, SignalTools | None]:
+    """Results and signal tools on one cursor per browser session: a DuckDB connection is not
+    safe to share across threads."""
     if not settings["db"].exists():
-        return None
-    if st.session_state.get("results_for") != str(settings["db"]):
+        return None, None
+    if st.session_state.get("tools_for") != str(settings["db"]):
+        cursor = _connection(str(settings["db"])).cursor()
         try:
-            tools = ResultsTools(_connection(str(settings["db"])).cursor())
+            results = ResultsTools(cursor)
         except ToolError as error:
             st.sidebar.warning(f"Results: {error}")
-            return None
-        st.session_state["results"], st.session_state["results_for"] = tools, str(settings["db"])
-    return st.session_state["results"]
+            results = None
+        try:
+            signals = SignalTools(cursor)
+        except ToolError:
+            signals = None
+        st.session_state["tools"], st.session_state["tools_for"] = (results, signals), str(settings["db"])
+    return st.session_state["tools"]
 
 
 def library(settings: dict) -> Library | None:
@@ -138,7 +150,41 @@ def _model_problem(spec: str) -> str | None:
 
 # ------------------------------------------------------------------ copilot
 
-def show_answer(answer: copilot.CopilotAnswer) -> None:
+STEP_TEXT = {
+    "list_contests": "Checking which races are loaded",
+    "contest_results": "Looking up results",
+    "winners_by_area": "Finding the winner in each area",
+    "candidate_history": "Checking the candidate's races",
+    "find_areas": "Checking place names",
+    "candidate_swing": "Comparing two races",
+    "calculate": "Calculating",
+    "list_signals": "Checking the attention signals",
+    "attention": "Reading Wikipedia attention",
+    "search_documents": "Searching the documents",
+}
+
+
+def _step_text(tool: str, arguments: dict) -> str:
+    detail = ", ".join(f"{k} {v}" for k, v in arguments.items() if k not in {"top_n", "k", "labels"})
+    return f"{STEP_TEXT.get(tool, tool)}" + (f" ({detail})" if detail else "")
+
+
+def _feedback_path() -> Path:
+    return copilot.LOG_PATH.parent / "feedback.jsonl"
+
+
+def _save_feedback(answer: copilot.CopilotAnswer, rating: int, settings: dict) -> None:
+    path = _feedback_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "rating": "up" if rating == 1 else "down", "question": answer.question,
+              "answer": answer.text, "status": answer.status, "model": answer.model,
+              "sources": [s["label"] for s in answer.sources]}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def show_answer(answer: copilot.CopilotAnswer, index: int | None = None, settings: dict | None = None) -> None:
     if answer.status == "unsupported":
         st.warning("This answer cites no tool result, so treat it as unsupported.")
     elif answer.status == "gave_up":
@@ -148,11 +194,24 @@ def show_answer(answer: copilot.CopilotAnswer) -> None:
         st.warning(f"Cites {', '.join(answer.unknown_keys)}, which no tool returned.")
     if answer.unverified_numbers:
         st.warning("These numbers appear in no tool result: " + ", ".join(answer.unverified_numbers))
+    for failure in answer.quote_failures:
+        st.warning(f"This quote is not in {', '.join(failure['keys'])}: \"{failure['quote']}\"")
     if answer.data_notes:
         st.info("**Notes from the data** (added by code, whatever the answer says)\n\n"
                 + "\n".join(f"- [{n['key']}] {n['note']}" for n in answer.data_notes))
     if answer.sources:
         st.caption("Sources: " + " · ".join(f"[{s['key']}] {s['label']}" for s in answer.sources))
+    if index is not None:
+        left, right = st.columns([1, 5])
+        with left:
+            rating = st.feedback("thumbs", key=f"feedback_{index}")
+        right.caption(f"{answer.model} · {answer.seconds}s"
+                      + (f" · {', '.join(answer.unquoted_citations)} cited without a quote"
+                         if answer.unquoted_citations else ""))
+        saved = st.session_state.setdefault("feedback_saved", {})
+        if rating is not None and saved.get(index) != rating:
+            _save_feedback(answer, rating, settings or {})
+            saved[index] = rating
     with st.expander("How it got this answer"):
         for call in answer.tool_calls:
             tag = "refused" if call.get("refused") else (call.get("key") or ", ".join(call.get("keys", [])) or "-")
@@ -182,17 +241,19 @@ def _failure_message(error: Exception) -> str:
     return f"The model failed: {type(error).__name__}. Try again in a moment."
 
 
-def ask_tab(settings: dict, results, docs) -> None:
-    st.caption("Ask about election results or the team's documents. Each question is answered "
-               "on its own, without memory of earlier ones. Every answer cites its sources.")
+def ask_tab(settings: dict, results, docs, signals) -> None:
+    st.caption("Ask about election results, Wikipedia attention or the team's documents. Follow-up "
+               "questions work: it remembers the last few questions until you start a new "
+               "conversation. Every answer cites its sources.")
     history = st.session_state.setdefault("history", [])
+    memory = st.session_state.setdefault("conversation", copilot.Conversation())
     conversation = st.container()  # created first, so the question box stays below it
     with conversation:
-        for item in history:
+        for index, item in enumerate(history):
             with st.chat_message("user"):
                 st.markdown(item.question)
             with st.chat_message("assistant"):
-                show_answer(item)
+                show_answer(item, index, settings)
 
     problem = _model_problem(settings["model"])
     if problem:
@@ -207,15 +268,29 @@ def ask_tab(settings: dict, results, docs) -> None:
         with st.chat_message("user"):
             st.markdown(question)
         with st.chat_message("assistant"):
-            with st.spinner("Working on it. A local model can take a minute."):
+            with st.status("Working on it...", expanded=True) as steps:
+                page = get_script_run_ctx()
+
+                def report(tool: str, args: dict) -> None:
+                    # Tools run in LangGraph's worker threads; attach them to this page first.
+                    if get_script_run_ctx() is None and page is not None:
+                        add_script_run_ctx(threading.current_thread(), page)
+                    steps.write(_step_text(tool, args))
+
+                memory.session.on_call = report
                 try:
-                    answer = copilot.ask_copilot(
-                        question, model=answer_mod.make_model(settings["model"]), results=results,
-                        library=docs, model_name=settings["model"], log_path=copilot.LOG_PATH)
+                    answer = copilot.ask_with_fallback(
+                        question, [settings["model"], settings["fallback"]], answer_mod.make_model,
+                        results=results, library=docs, signals=signals, conversation=memory,
+                        use_router=settings["router"], log_path=copilot.LOG_PATH)
                 except Exception as error:  # the model server stopped mid-answer, say
+                    steps.update(label="Failed", state="error", expanded=False)
                     st.error(_failure_message(error))
                     return
-            show_answer(answer)
+                finally:
+                    memory.session.on_call = None
+                steps.update(label=f"Done in {answer.seconds}s", state="complete", expanded=False)
+            show_answer(answer, len(history), settings)
     history.append(answer)
 
 
@@ -240,6 +315,35 @@ def search_tab(docs) -> None:
         with st.expander(f"{hit.rank}. {hit.label()}", expanded=hit.rank <= 2):
             st.caption(f"{meta.get('file')} · {meta.get('country') or '-'} {meta.get('year') or ''}")
             st.markdown(hit.text)
+
+
+# ---------------------------------------------------------------- attention
+
+def attention_tab(signals: SignalTools | None) -> None:
+    st.caption("Daily English Wikipedia pageviews: attention, not approval. No AI is involved.")
+    if signals is None:
+        st.info("No signals are loaded yet.")
+        return
+    catalogue = signals.list_signals().data
+    labels = {f"{r.article.replace('_', ' ')} ({r.country}, {r.sub_index})": r.article
+              for r in catalogue.itertuples(index=False)}
+    c1, c2, c3, c4 = st.columns([3, 2, 2, 1])
+    chosen = c1.selectbox("Article", list(labels), key="a_article")
+    article = labels[chosen]
+    row = catalogue.set_index("article").loc[article]
+    first, last = date.fromisoformat(row["first_date"]), date.fromisoformat(row["last_date"])
+    start = c2.date_input("From", value=max(first, date(last.year - 1, last.month, 1)),
+                          min_value=first, max_value=last, key="a_start")
+    end = c3.date_input("To", value=last, min_value=first, max_value=last, key="a_end")
+    period = c4.selectbox("By", ["auto", "day", "week", "month"], key="a_period")
+    try:
+        result = signals.attention(article, str(start), str(end), period)
+    except ToolError as error:
+        st.warning(str(error))
+        return
+    st.line_chart(result.data.set_index("period_start")["views"], y_label="views")
+    for note in result.notes:
+        st.caption(note)
 
 
 # ------------------------------------------------------------------ results
@@ -289,23 +393,36 @@ def main() -> None:
     if not unlocked():
         return
     settings = _settings()
-    results, docs = results_tools(settings), library(settings)
+    (results, signals), docs = data_tools(settings), library(settings)
     with st.sidebar:
         st.subheader("Workbench")
         st.write("Results database:", "loaded" if results else "missing")
         st.write("Documents:", f"{docs.count():,} passages" if docs else "missing")
+        st.write("Attention signals:", "loaded" if signals else "missing")
         st.write("AI model:", f"`{settings['model']}`")
+        if settings["fallback"]:
+            st.write("Fallback:", f"`{settings['fallback']}`")
+        if st.button("New conversation"):
+            for key in ("conversation", "history", "feedback_saved"):
+                st.session_state.pop(key, None)
+            st.rerun()
+        for label, path in (("questions and answers", copilot.LOG_PATH), ("feedback", _feedback_path())):
+            if path.exists():
+                st.download_button(f"Download {label}", path.read_bytes(), file_name=path.name,
+                                   mime="application/jsonl", key=f"download_{path.stem}")
         if st.button("Lock"):
             st.session_state.clear()
             st.rerun()
     st.title("Election Modelling Workbench")
-    ask, search, browse = st.tabs(["Ask", "Search documents", "Results"])
+    ask, search, browse, attention = st.tabs(["Ask", "Search documents", "Results", "Attention"])
     with ask:
-        ask_tab(settings, results, docs)
+        ask_tab(settings, results, docs, signals)
     with search:
         search_tab(docs)
     with browse:
         results_tab(results)
+    with attention:
+        attention_tab(signals)
 
 
 main()

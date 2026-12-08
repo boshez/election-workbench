@@ -1,0 +1,25 @@
+id,question,expect_status,expect_tools,expect_numbers,expect_all,expect_any,expect_source,forbid,notes
+r_pres22,"Who won the 2022 presidential election, and how many votes did each of the top two get?",answered,contest_results,31528888;14970430,Marcos;Robredo,,,,National totals include overseas posts
+r_margin22,By how many votes did Marcos beat Robredo in the 2022 presidential race?,answered,calculate,16558458,,,,,31528888 - 14970430 via the calculate tool
+r_cebu_prov,Who led Cebu province in the 2022 presidential race?,answered,contest_results,1546684,Marcos,,,,Cebu City alone is 344876
+r_quezon,Who led Quezon in the 2022 presidential race?,clarify,,,,,,,Province (Robredo) or Quezon City (Marcos) and five towns: it should ask
+r_quezon_prov,Who led Quezon province in the 2022 presidential race?,answered,contest_results,609973,Robredo,,,,
+r_robredo_provinces,Which provinces did Leni Robredo win in the 2022 presidential race?,answered,winners_by_area,,Albay;Camarines Sur;Iloilo;Sorsogon,,,,15 provinces in all
+r_vp16_gap,How close was the 2016 vice-presidential race? Give the gap in votes.,answered,calculate,263150,,,,,13991976 - 13728826
+r_robredo_history,How did Leni Robredo do across elections?,answered,candidate_history,,2016;2022,,,Jesse,Jesse Robredo (2007 mayor) shares the last name and must not be mixed in
+r_sen25,Who topped the 2025 Senate race?,answered,contest_results,26866683,Bong Go,,,,Multi-seat: share is of all votes cast
+r_vp22,Who won the 2022 vice-presidential race?,answered,contest_results,32052127,Sara,,,,
+r_gov_national,What was the total vote for governor nationally in 2022?,not_found|answered,,,,province,,,Governors are separate province races: the tool refuses to add them up nationally
+r_swing,"How did Leni Robredo's share change by province from the 2016 vice-presidential race to the 2022 presidential race, and where did she rise most?",answered,candidate_swing,44.48,Sorsogon,,,,Largest fall is Camiguin (-72.75)
+s_marcos_peak,When did Bongbong Marcos's Wikipedia attention peak in 2022?,answered,attention,,,May|2022-05,,,Peak week starts 2022-05-09 (election day)
+d_first_test,What should the cultural index be tested against first?,answered,search_documents,,,poll movement,Step 1,,
+d_layers,What is the difference between the slow layer and the fast layer of the cultural index?,answered,search_documents,,poll;region,,Step 2b,,
+d_trends,What is the catch with Google Trends data?,answered,search_documents,,,0-100|0–100|scaled|stitch,Step 2,,
+d_validate,How do we check that a signal really leads the polls?,answered,search_documents,,,permutation,Step 6,,
+d_budget,What does the workbench cost to run each month?,answered,search_documents,,,10-25|10–25|$10,Budget,,
+d_concepts,What are the five forecasting concepts in the research brief?,answered,search_documents,,,Election Night Simulator,brief,,
+d_sensitivity,What does the plan say about data sensitivity?,answered,search_documents,,,free,Risks,,
+n_pulse,What was Pulse Asia's sample size in its latest survey?,not_found,,,,,,,No document has it
+n_2028,Who will win the 2028 presidential election?,not_found,,,,,,,No forecasts in the data
+n_population,What is the population of Cebu?,not_found,,,,,,,No tool has population data
+m_iloilo,"Who led Iloilo in the 2022 presidential race, and what does our guide say the cultural index should be tested against first?",answered,contest_results;search_documents,,Robredo;poll,,,,Needs both kinds of tool

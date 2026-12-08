@@ -1,15 +1,25 @@
-"""The copilot: an agent that answers questions with the results tools and the document library.
+"""The copilot: an agent that answers questions with the workbench's tools.
 
-It is a LangGraph agent (LangChain's create_agent) with six tools: the five query
-tools over the results database and a search over the document library. Every tool
-result gets a key, T1, T2... for results and D1, D2... for document excerpts, and the
-model must cite those keys.
+It is a LangGraph agent (LangChain's create_agent) with these tools:
+- results: list_contests, contest_results, winners_by_area, candidate_history,
+  find_areas and candidate_swing, over the results database;
+- signals: list_signals and attention, over daily Wikipedia pageviews;
+- calculate: arithmetic on numbers that already came back from a tool;
+- search_documents: the document library.
+
+Every tool result gets a key, T1, T2... for results, calculations and signals, and
+D1, D2... for document excerpts, and the model must cite those keys.
 
 The rules in the prompt are also checked in code after the model answers:
 - every cited key must exist in this conversation,
 - an answer with no valid citation is marked "unsupported",
 - every number of 100 or more, and every decimal, must appear in a tool result,
-  the question or a tool's arguments; others are listed as unverified.
+  the question or a tool's arguments; others are listed as unverified,
+- a quote placed before a document key must really be in that passage,
+- calculate refuses inputs that no tool returned, so its results stay checkable.
+
+A Conversation carries memory between questions: earlier results stay citable and the
+model sees the last few turns, so follow-ups such as "and in 2016?" work.
 
 Run from the project folder:
     uv run python -m workbench.copilot "Who won the 2022 presidential race in Cebu?"
@@ -24,39 +34,64 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from pydantic import BaseModel, Field
 
 from workbench.library import ROOT, Library
+from workbench.text import display_name
 from workbench.tools import ResultsTools, ToolError
 
 LOG_PATH = ROOT / "data" / "logs" / "copilot_log.jsonl"
 MAX_ROWS = 40           # rows per tool result the model sees
 RECURSION_LIMIT = 24    # agent steps before giving up (about 11 tool calls)
+MEMORY_TURNS = 3        # earlier question-and-answer turns the model sees again
+NAME_COLUMNS = ("candidate", "leader", "runner_up")
 
 SYSTEM_PROMPT = """You are the copilot of an election modelling team's workbench.
 
 Tools:
 - Results tools read a database of Philippine election results: votes per candidate per city or
-  municipality, 2007 to 2025. Each result comes with notes on coverage and how to read it.
+  municipality, 2007 to 2025. candidate_swing compares one candidate's share by area across two
+  races. Each result comes with notes on coverage and how to read it.
+- calculate does arithmetic (difference, sum, percent change, share, ratio) on numbers copied
+  from earlier tool results.
+- list_signals and attention read daily Wikipedia pageviews: attention to people, issues and
+  pastimes in the Philippines and Pakistan.
 - search_documents searches the team's document library: rules, methods, plans and write-ups.
 
 Rules:
-1. Every number in your answer must appear in a tool result from this conversation. Copy it as
-   written. Do not round, add, subtract or calculate new numbers. If the question needs a
-   calculation no tool performs, give the tool's figures and say the calculation is not done here.
-2. Cite every fact. Each tool result starts with a key such as T1 (results) or D3 (a document
-   excerpt). Put the key in square brackets after the fact it supports, like [T1] or [D3].
+1. Every number in your answer must come from a tool result in this conversation, copied as
+   written. Never calculate in your head: for a difference, sum, change or share, call calculate
+   with numbers copied from earlier results, and cite its key.
+2. Cite every fact with its key in square brackets, like [T1] or [D3]. When you cite a document
+   excerpt (a D key), put a short exact quote from it, 3 to 15 words, in double quotes just
+   before the key, for example: start with "poll movements as the target" [D1].
 3. If the tools do not answer the question, start your reply with NOT FOUND and say what is missing.
-4. Check names before filtering: use find_areas for places and list_contests for years and
-   positions. Positions are in capitals, for example PRESIDENT, SENATOR, GOVERNOR.
-5. Read the notes that come back with each result (coverage gaps, overseas votes, multi-seat
-   races) and mention any that change the meaning of the answer.
-6. Be brief: a few sentences or a short table."""
+4. Check names before filtering: find_areas for places, list_contests for years and positions,
+   list_signals for signal names. Positions are in capitals, for example PRESIDENT, SENATOR.
+5. If a tool replies AMBIGUOUS, ask the user which one they mean, listing the options in one
+   sentence. Do not pick one yourself.
+6. Read the notes that come back with each result and mention any that change the meaning.
+7. Write people's names as in the *_name fields (Bongbong Marcos, not MARCOS, BONGBONG).
+8. Earlier questions and results in this conversation are still available for follow-ups.
+9. Be brief: a few sentences or a short table."""
+
+ROUTER_PROMPT = """Classify this question for an election modelling workbench. Reply with one word:
+results - Philippine election results, candidates, votes, swings, or Wikipedia attention to people and issues
+documents - the team's documents: methods, the cultural index guide, plans, research briefs
+both - needs results and documents
+out_of_scope - anything else
+
+Question: {question}"""
+ROUTES = ("results", "documents", "both", "out_of_scope")
+OUT_OF_SCOPE = ("NOT FOUND. That is outside what the workbench covers: Philippine election results "
+                "(2007 to 2025), Wikipedia attention signals for the Philippines and Pakistan, and "
+                "the team's documents.")
 
 Level = Literal["national", "region", "province", "district", "city"]
 
@@ -66,20 +101,26 @@ Level = Literal["national", "region", "province", "district", "city"]
 @dataclass
 class Evidence:
     key: str
-    kind: str        # "results" or "document"
+    kind: str        # "results", "signal", "calculation" or "document"
     tool: str
     arguments: dict
     label: str
-    text: str        # exactly what the model saw, used for the number check
+    text: str        # exactly what the model saw, used for the number and quote checks
     notes: list[str] = field(default_factory=list)  # the tool's caveats, shown to the user
 
 
 class Session:
-    """Keys every tool result so the answer's citations can be checked afterwards."""
+    """Keys every tool result so the answer's citations can be checked afterwards.
 
-    def __init__(self):
+    on_call, if set, is called with (tool name, arguments) as each tool starts, so a
+    page can show progress.
+    """
+
+    def __init__(self, on_call: Callable[[str, dict], None] | None = None):
         self.evidence: dict[str, Evidence] = {}
         self.calls: list[dict] = []
+        self.questions: list[str] = []
+        self.on_call = on_call
         self._by_chunk: dict[str, str] = {}
         self._counts = {"T": 0, "D": 0}
 
@@ -87,10 +128,18 @@ class Session:
         self._counts[prefix] += 1
         return f"{prefix}{self._counts[prefix]}"
 
+    def start_call(self, tool: str, arguments: dict) -> None:
+        self.calls.append({"tool": tool, "arguments": dict(arguments)})
+        if self.on_call is not None:
+            try:
+                self.on_call(tool, dict(arguments))
+            except Exception as error:  # noqa: BLE001  (showing progress must never break an answer)
+                print(f"Progress display failed: {error!r}", file=sys.stderr)
+
     def add_result(self, tool: str, arguments: dict, label: str, text: str,
-                   notes: list[str] | None = None) -> str:
+                   notes: list[str] | None = None, kind: str = "results") -> str:
         key = self._next("T")
-        self.evidence[key] = Evidence(key, "results", tool, arguments, label, text, notes or [])
+        self.evidence[key] = Evidence(key, kind, tool, arguments, label, text, notes or [])
         return key
 
     def add_excerpt(self, chunk_id: str, arguments: dict, label: str, text: str) -> str:
@@ -101,8 +150,32 @@ class Session:
         self.evidence[key] = Evidence(key, "document", "search_documents", arguments, label, text)
         return key
 
+    def allowed_text(self) -> str:
+        """Everything a number in an answer may legitimately come from."""
+        return "\n".join(self.questions + [e.text for e in self.evidence.values()]
+                         + [json.dumps(c["arguments"], default=str) for c in self.calls])
+
+
+@dataclass
+class Conversation:
+    """Memory between questions: one Session (keys keep counting) and the message history."""
+    session: Session = field(default_factory=Session)
+    messages: list = field(default_factory=list)
+    turns: int = 0
+
+    def recent(self, keep_turns: int = MEMORY_TURNS) -> list:
+        """The last keep_turns question-and-answer turns, cut at a question so tool calls stay paired."""
+        starts = [i for i, m in enumerate(self.messages) if getattr(m, "type", "") == "human"]
+        if keep_turns <= 0 or not starts:
+            return []
+        return list(self.messages[starts[-keep_turns] if len(starts) >= keep_turns else starts[0]:])
+
 
 # ---------------------------------------------------------------------- tools
+
+class NoArgs(BaseModel):
+    pass
+
 
 class ListContestsArgs(BaseModel):
     year: int | None = Field(None, description="Election year, or leave out for all years")
@@ -136,6 +209,32 @@ class FindAreasArgs(BaseModel):
     year: int | None = Field(None, description="Only areas present in this year")
 
 
+class SwingArgs(BaseModel):
+    last_name: str = Field(description="Candidate's last name")
+    year_a: int = Field(description="Year of the earlier race, e.g. 2016")
+    position_a: str = Field(description="Position of the earlier race, e.g. VICE PRESIDENT")
+    year_b: int = Field(description="Year of the later race, e.g. 2022")
+    position_b: str = Field(description="Position of the later race, e.g. PRESIDENT")
+    level: Level = Field("province", description="Geographic level of the areas")
+    first_name: str | None = Field(None, description="Start of the first name, if several share the last name")
+    region: str | None = Field(None, description="Only this region")
+
+
+class AttentionArgs(BaseModel):
+    article: str = Field(description="Article name from list_signals, e.g. Bongbong_Marcos")
+    start: str | None = Field(None, description="First day, YYYY-MM-DD (default: a year before the end)")
+    end: str | None = Field(None, description="Last day, YYYY-MM-DD (default: the latest data)")
+    period: Literal["auto", "day", "week", "month"] = Field("auto", description="How to add up the days")
+
+
+class CalculateArgs(BaseModel):
+    operation: Literal["difference", "sum", "percent_change", "share_pct", "ratio"] = Field(
+        description="difference: a - b; sum: all values; percent_change: (b - a) / a * 100 with a "
+                    "the old value and b the new; share_pct: a / b * 100; ratio: a / b")
+    values: list[float] = Field(description="Numbers copied exactly from earlier tool results, in order a, b, ...")
+    labels: list[str] | None = Field(None, description="What each value is, e.g. ['Robredo 2016', 'Marcos 2016']")
+
+
 class SearchDocumentsArgs(BaseModel):
     query: str = Field(description="What to look for, in plain words")
     country: str | None = Field(None, description="Country code, e.g. PH or PK")
@@ -149,27 +248,43 @@ def _compact(arguments: dict) -> dict:
     return {k: v for k, v in arguments.items() if v is not None}
 
 
-def build_tools(session: Session, results: ResultsTools | None, library: Library | None) -> list:
+def build_tools(session: Session, results: ResultsTools | None, library: Library | None,
+                signals=None, kinds: set[str] | None = None) -> list:
+    """The agent's tools. kinds limits them to some of: results, signals, documents."""
     from langchain_core.tools import StructuredTool
 
+    kinds = kinds or {"results", "signals", "documents"}
     tools = []
-    if results is not None:
-        specs = [
-            ("list_contests", results.list_contests, ListContestsArgs),
-            ("contest_results", results.contest_results, ContestResultsArgs),
-            ("winners_by_area", results.winners_by_area, WinnersArgs),
-            ("candidate_history", results.candidate_history, CandidateHistoryArgs),
-            ("find_areas", results.find_areas, FindAreasArgs),
+    specs = []
+    if results is not None and "results" in kinds:
+        specs += [
+            ("list_contests", results.list_contests, ListContestsArgs, "results"),
+            ("contest_results", results.contest_results, ContestResultsArgs, "results"),
+            ("winners_by_area", results.winners_by_area, WinnersArgs, "results"),
+            ("candidate_history", results.candidate_history, CandidateHistoryArgs, "results"),
+            ("find_areas", results.find_areas, FindAreasArgs, "results"),
+            ("candidate_swing", results.candidate_swing, SwingArgs, "results"),
         ]
-        for name, method, schema in specs:
-            tools.append(StructuredTool.from_function(
-                _results_runner(session, name, method), name=name,
-                description=inspect.getdoc(method), args_schema=schema))
+    if signals is not None and kinds & {"results", "signals"}:
+        specs += [
+            ("list_signals", signals.list_signals, NoArgs, "signal"),
+            ("attention", signals.attention, AttentionArgs, "signal"),
+        ]
+    for name, method, schema, kind in specs:
+        tools.append(StructuredTool.from_function(
+            _results_runner(session, name, method, kind), name=name,
+            description=inspect.getdoc(method), args_schema=schema))
+    if specs:
+        tools.append(StructuredTool.from_function(
+            _calculator(session), name="calculate", args_schema=CalculateArgs,
+            description="Arithmetic on numbers that came back from earlier tool results: "
+                        "difference, sum, percent_change, share_pct or ratio. Inputs that no "
+                        "tool returned are refused."))
 
-    if library is not None:
+    if library is not None and "documents" in kinds:
         def search_documents(**arguments) -> str:
             arguments = _compact(arguments)
-            session.calls.append({"tool": "search_documents", "arguments": dict(arguments)})  # a copy: pops below
+            session.start_call("search_documents", arguments)
             query, k = arguments.pop("query"), arguments.pop("k", 5)
             hits = library.search(query, k=k, **arguments)
             if not hits:
@@ -188,10 +303,19 @@ def build_tools(session: Session, results: ResultsTools | None, library: Library
     return tools
 
 
-def _results_runner(session: Session, name: str, method):
+def _with_names(rows: list[dict]) -> list[dict]:
+    """Add readable names next to the stored ones: "MARCOS, BONGBONG" gets "Bongbong Marcos"."""
+    for row in rows:
+        for column in NAME_COLUMNS:
+            if row.get(column):
+                row[f"{column}_name"] = display_name(row[column])
+    return rows
+
+
+def _results_runner(session: Session, name: str, method, kind: str = "results"):
     def run(**arguments) -> str:
         arguments = _compact(arguments)
-        session.calls.append({"tool": name, "arguments": arguments})
+        session.start_call(name, arguments)
         try:
             result = method(**arguments)
         except ToolError as error:
@@ -200,17 +324,78 @@ def _results_runner(session: Session, name: str, method):
         payload = result.to_dict(max_rows=MAX_ROWS)
         if payload["truncated"]:
             payload["notes"] = [f"Only the first {MAX_ROWS} of {payload['row_count']} rows are shown. "
-                                "Do not describe the rest; narrow with region, province or top_n "
-                                "and call again."] + payload["notes"]
+                                "Do not describe the rest; narrow the question and call again."] + payload["notes"]
+        payload["rows"] = _with_names(payload["rows"])
         text = json.dumps({k: payload[k] for k in ("row_count", "truncated", "rows", "notes")},
                           default=str, ensure_ascii=False)
-        source = result.provenance[0]["file_name"] if result.provenance else "results database"
+        source = (result.provenance[0].get("file_name") if result.provenance else None) or "the database"
         label = f"{name}({', '.join(f'{k}={v}' for k, v in arguments.items())}) from {source}"
         caveats = [n for n in result.notes if not n.startswith("Filtered to")]  # those repeat the arguments
-        key = session.add_result(name, arguments, label, text, caveats)
+        key = session.add_result(name, arguments, label, text, caveats, kind=kind)
         session.calls[-1]["key"] = key
         return f"Result key: {key}\n{text}"
     return run
+
+
+# ---------------------------------------------------------------- calculator
+
+def _plain(value: float) -> str:
+    """A number in the same form _numbers gives: no commas, no trailing zeros."""
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:.10f}".rstrip("0").rstrip(".")
+
+
+def _shown(value: float, decimals: int) -> str:
+    if decimals == 0 and float(value).is_integer():
+        return f"{int(value):,}"
+    return f"{value:,.{decimals}f}"
+
+
+def _calculator(session: Session):
+    def calculate(operation: str, values: list[float], labels: list[str] | None = None) -> str:
+        shown = [int(v) if float(v).is_integer() else v for v in values]
+        arguments = _compact({"operation": operation, "values": shown, "labels": labels})
+        session.start_call("calculate", arguments)
+
+        def refuse(message: str) -> str:
+            session.calls[-1]["refused"] = message
+            return f"Tool refused (no key, nothing to cite): {message}"
+
+        allowed = _numbers("\n".join(session.questions + [e.text for e in session.evidence.values()]))
+        missing = [_shown(v, 2 if not float(v).is_integer() else 0) for v in values
+                   if _plain(v) not in allowed]
+        if missing:
+            return refuse(f"these inputs are in no tool result: {missing}. Copy numbers exactly "
+                          "from earlier results, or look them up first.")
+        pairwise = operation != "sum"
+        if pairwise and len(values) != 2:
+            return refuse(f"{operation} takes exactly two values (a, b).")
+        if not pairwise and len(values) < 2:
+            return refuse("sum takes two or more values.")
+        names = (labels or []) + [f"value {i + 1}" for i in range(len(labels or []), len(values))]
+        a, b = (values + [0, 0])[:2]
+        if operation in {"percent_change", "share_pct", "ratio"} and (a if operation == "percent_change" else b) == 0:
+            return refuse("division by zero.")
+        whole = all(float(v).is_integer() for v in values)
+        if operation == "difference":
+            result, decimals, formula = a - b, 0 if whole else 2, f"{names[0]} - {names[1]}"
+        elif operation == "sum":
+            result, decimals, formula = sum(values), 0 if whole else 2, " + ".join(names)
+        elif operation == "percent_change":
+            result, decimals, formula = (b - a) / a * 100, 2, f"({names[1]} - {names[0]}) / {names[0]} x 100"
+        elif operation == "share_pct":
+            result, decimals, formula = a / b * 100, 2, f"{names[0]} / {names[1]} x 100"
+        else:
+            result, decimals, formula = a / b, 4, f"{names[0]} / {names[1]}"
+        result = round(result, decimals)
+        inputs = ", ".join(f"{n} = {_shown(v, 0 if float(v).is_integer() else 2)}" for n, v in zip(names, values))
+        text = f"{operation}: {formula} = {_shown(result, decimals)} (inputs: {inputs})"
+        label = f"calculate({operation}: {inputs})"
+        key = session.add_result("calculate", arguments, label, text, kind="calculation")
+        session.calls[-1]["key"] = key
+        return f"Result key: {key}\n{text}"
+    return calculate
 
 
 # --------------------------------------------------------------------- checks
@@ -218,6 +403,7 @@ def _results_runner(session: Session, name: str, method):
 _BRACKETS = re.compile(r"\[([^\]]+)\]")
 _KEY = re.compile(r"^[TD]\d+$")
 _NUMBER = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?")
+_QUOTED = re.compile(r"[\"“]([^\"“”]{6,400})[\"”]\s*[,.;:]?\s*\[([^\]]+)\]")
 
 
 def cited_keys(text: str) -> list[str]:
@@ -227,6 +413,10 @@ def cited_keys(text: str) -> list[str]:
             if _KEY.match(part.strip()) and part.strip() not in keys:
                 keys.append(part.strip())
     return keys
+
+
+def _keys_in(group: str) -> list[str]:
+    return [p.strip() for p in re.split(r"[,;\s]+", group) if _KEY.match(p.strip())]
 
 
 def _numbers(text: str) -> set[str]:
@@ -253,25 +443,62 @@ def unverified_numbers(answer: str, allowed_text: str) -> list[str]:
     return out
 
 
+def _words(text: str) -> str:
+    """Lowercase words only, so a quote matches across punctuation, markdown and line breaks."""
+    return " ".join(re.findall(r"[a-z0-9%]+", text.lower().replace("’", "'")))
+
+
+def check_quotes(answer: str, evidence: dict[str, Evidence]) -> tuple[list[dict], list[str]]:
+    """Quotes placed before document keys that are not in those passages, and document keys
+    cited without a quote."""
+    failures, quoted_at = [], set()
+    for match in _QUOTED.finditer(answer):
+        keys = [k for k in _keys_in(match.group(2)) if k.startswith("D") and k in evidence]
+        if not keys:
+            continue
+        quoted_at.add(match.start(2) - 1)
+        quote = match.group(1)
+        if not any(_words(quote) in _words(evidence[k].text) for k in keys):
+            failures.append({"keys": keys, "quote": quote})
+    unquoted = []
+    for bracket in _BRACKETS.finditer(answer):
+        if bracket.start() in quoted_at:
+            continue
+        unquoted += [k for k in _keys_in(bracket.group(1))
+                     if k.startswith("D") and k in evidence and k not in unquoted]
+    return failures, unquoted
+
+
+def is_quota_error(error: Exception) -> bool:
+    text = f"{type(error).__name__} {error}"
+    return "429" in text or "RESOURCE_EXHAUSTED" in text or "rate limit" in text.lower() \
+        or "quota" in text.lower()
+
+
 # --------------------------------------------------------------------- answer
 
 @dataclass
 class CopilotAnswer:
     question: str
-    status: str  # answered, not_found, unsupported, gave_up
+    status: str  # answered, not_found, unsupported, clarify, gave_up
     text: str
     sources: list[dict] = field(default_factory=list)
     unknown_keys: list[str] = field(default_factory=list)
     unverified_numbers: list[str] = field(default_factory=list)
     tool_calls: list[dict] = field(default_factory=list)
     model: str = ""
-    uncited: list[dict] = field(default_factory=list)  # evidence returned but not cited
+    uncited: list[dict] = field(default_factory=list)  # evidence returned this turn but not cited
     data_notes: list[dict] = field(default_factory=list)  # caveats on the cited results
+    quote_failures: list[dict] = field(default_factory=list)  # quotes not in the cited passage
+    unquoted_citations: list[str] = field(default_factory=list)  # document keys cited without a quote
+    turn: int = 1
+    route: str | None = None
+    seconds: float = 0.0
 
     def render(self, verbose: bool = False) -> str:
         lines = []
         if verbose and self.tool_calls:
-            lines.append("Tool calls:")
+            lines.append("Tool calls:" + (f" (route: {self.route})" if self.route else ""))
             for call in self.tool_calls:
                 if call.get("refused"):
                     tag = "refused"
@@ -291,6 +518,10 @@ class CopilotAnswer:
             lines.append(f"\nWarning: cites {self.unknown_keys}, which no tool returned.")
         if self.unverified_numbers:
             lines.append(f"Warning: these numbers appear in no tool result: {', '.join(self.unverified_numbers)}")
+        for failure in self.quote_failures:
+            lines.append(f"Warning: the quote \"{failure['quote']}\" is not in {', '.join(failure['keys'])}.")
+        if self.unquoted_citations:
+            lines.append(f"Note: {', '.join(self.unquoted_citations)} cited without a quote to check.")
         if self.sources:
             lines.append("\nSources:")
             for source in self.sources:
@@ -308,42 +539,78 @@ def _text_of(message) -> str:
     return "".join(part.get("text", "") for part in content if isinstance(part, dict)).strip()
 
 
+def route_question(model, question: str) -> str:
+    """One cheap model call that sorts the question; anything unclear counts as "both"."""
+    reply = _text_of(model.invoke(ROUTER_PROMPT.format(question=question))).lower()
+    for route in ROUTES:
+        if route in reply.replace("-", "_").replace(" ", "_"):
+            return route
+    return "both"
+
+
 def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
-                library: Library | None = None, model_name: str = "",
-                recursion_limit: int = RECURSION_LIMIT, log_path: Path | None = LOG_PATH) -> CopilotAnswer:
+                library: Library | None = None, signals=None, model_name: str = "",
+                recursion_limit: int = RECURSION_LIMIT, log_path: Path | None = LOG_PATH,
+                conversation: Conversation | None = None, use_router: bool = False) -> CopilotAnswer:
     from langchain.agents import create_agent
     from langgraph.errors import GraphRecursionError
 
-    session = Session()
-    agent = create_agent(model, build_tools(session, results, library), system_prompt=SYSTEM_PROMPT)
-    try:
-        state = agent.invoke({"messages": [{"role": "user", "content": question}]},
-                             config={"recursion_limit": recursion_limit})
-        text = _text_of(state["messages"][-1])
-        gave_up = False
-    except GraphRecursionError:
-        text, gave_up = "NOT FOUND. The copilot used too many steps without reaching an answer.", True
+    started = time.perf_counter()
+    conversation = conversation if conversation is not None else Conversation()
+    session = conversation.session
+    if not session.questions or session.questions[-1] != question:
+        session.questions.append(question)
+    first_call = len(session.calls)
+    before = set(session.evidence)
 
+    route = None
+    if use_router and conversation.turns == 0:  # follow-ups lean on context a router can't see
+        route = route_question(model, question)
+    if route == "out_of_scope":
+        text, gave_up, state = OUT_OF_SCOPE, False, None
+    else:
+        kinds = {"results": {"results", "signals"}, "documents": {"documents"}}.get(route)
+        agent = create_agent(model, build_tools(session, results, library, signals, kinds),
+                             system_prompt=SYSTEM_PROMPT)
+        history = conversation.recent(MEMORY_TURNS)
+        try:
+            state = agent.invoke({"messages": history + [{"role": "user", "content": question}]},
+                                 config={"recursion_limit": recursion_limit})
+            text, gave_up = _text_of(state["messages"][-1]), False
+        except GraphRecursionError:
+            state = None
+            text, gave_up = "NOT FOUND. The copilot used too many steps without reaching an answer.", True
+    if state is not None:
+        conversation.messages = state["messages"]
+    conversation.turns += 1
+
+    calls = session.calls[first_call:]
     keys = cited_keys(text)
     known = [k for k in keys if k in session.evidence]
     sources = [{"key": k, "kind": session.evidence[k].kind, "label": session.evidence[k].label}
                for k in known]
-    allowed = "\n".join([question] + [e.text for e in session.evidence.values()]
-                        + [json.dumps(c["arguments"], default=str) for c in session.calls])
+    asked_back = any(str(c.get("refused", "")).startswith("AMBIGUOUS") for c in calls)
     if gave_up:
         status = "gave_up"
     elif text.upper().startswith("NOT FOUND"):
         status = "not_found"
+    elif known:
+        status = "answered"
     else:
-        status = "answered" if known else "unsupported"
+        status = "clarify" if asked_back and "?" in text else "unsupported"
+    failures, unquoted = check_quotes(text, {k: session.evidence[k] for k in known})
 
     answer = CopilotAnswer(
         question=question, status=status, text=text, sources=sources,
         unknown_keys=[k for k in keys if k not in session.evidence],
-        unverified_numbers=[] if status == "not_found" else unverified_numbers(text, allowed),
-        tool_calls=session.calls, model=model_name,
-        uncited=[{"key": k, "label": e.label} for k, e in session.evidence.items() if k not in known],
-        data_notes=[{"key": k, "note": n} for k in known for n in session.evidence[k].notes])
+        unverified_numbers=[] if status in ("not_found", "clarify")
+        else unverified_numbers(text, session.allowed_text()),
+        tool_calls=calls, model=model_name,
+        uncited=[{"key": k, "label": e.label} for k, e in session.evidence.items()
+                 if k not in before and k not in known],
+        data_notes=[{"key": k, "note": n} for k in known for n in session.evidence[k].notes],
+        quote_failures=failures, unquoted_citations=unquoted, turn=conversation.turns,
+        route=route, seconds=round(time.perf_counter() - started, 1))
     if log_path is not None:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         record = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **asdict(answer)}
@@ -352,12 +619,48 @@ def ask_copilot(question: str, *, model, results: ResultsTools | None = None,
     return answer
 
 
+def ask_with_fallback(question: str, model_names: list[str], make_model, **kwargs) -> CopilotAnswer:
+    """Try each model in turn, moving on only when one has used up its quota."""
+    last_error = None
+    for name in [m for m in model_names if m]:
+        try:
+            return ask_copilot(question, model=make_model(name), model_name=name, **kwargs)
+        except Exception as error:  # noqa: BLE001  (only quota errors move on)
+            if not is_quota_error(error):
+                raise
+            print(f"{name} is out of quota; trying the next model.", file=sys.stderr)
+            last_error = error
+    raise last_error if last_error else ValueError("No model to ask.")
+
+
 # ------------------------------------------------------------------------ cli
+
+def open_tools(db_path: Path, index_dir: Path, embeddings: str):
+    """Results, signals and library from whatever is built. Returns (results, signals, library, con)."""
+    from workbench import db
+    from workbench.library import DEFAULT_CHUNKER
+    from workbench.signal_tools import SignalTools
+
+    results = signals = library = con = None
+    if Path(db_path).exists():
+        con = db.connect(db_path, read_only=True)
+        try:
+            results = ResultsTools(con)
+        except ToolError as error:
+            print(f"Results tools off: {error}", file=sys.stderr)
+        try:
+            signals = SignalTools(con)
+        except ToolError:
+            signals = None
+    if (Path(index_dir) / "index_info.json").exists():
+        library = Library(index_dir, embeddings, DEFAULT_CHUNKER)
+    return results, signals, library, con
+
 
 def main(argv: list[str] | None = None) -> int:
     from workbench import db
     from workbench.answer import DEFAULT_MODEL, make_model, model_problem
-    from workbench.library import DEFAULT_CHUNKER, DEFAULT_EMBEDDINGS, INDEX_DIR
+    from workbench.library import DEFAULT_EMBEDDINGS, INDEX_DIR
 
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -367,6 +670,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--index-dir", type=Path, default=INDEX_DIR)
     parser.add_argument("--embeddings", default=os.environ.get("WORKBENCH_EMBEDDINGS", DEFAULT_EMBEDDINGS))
     parser.add_argument("--model", default=os.environ.get("WORKBENCH_MODEL", DEFAULT_MODEL))
+    parser.add_argument("--fallback-model", default=os.environ.get("WORKBENCH_FALLBACK_MODEL"),
+                        help="model to use when the first is out of quota")
+    parser.add_argument("--router", action="store_true", default=os.environ.get("WORKBENCH_ROUTER") == "1",
+                        help="sort the question first and give the agent only the tools it needs")
     args = parser.parse_args(argv)
 
     problem = model_problem(args.model)
@@ -374,23 +681,15 @@ def main(argv: list[str] | None = None) -> int:
         print(problem, file=sys.stderr)
         return 2
 
-    results = library = None
-    con = None
-    if args.db.exists():
-        con = db.connect(args.db, read_only=True)
-        try:
-            results = ResultsTools(con)
-        except ToolError as error:
-            print(f"Results tools off: {error}", file=sys.stderr)
-    if (args.index_dir / "index_info.json").exists():
-        library = Library(args.index_dir, args.embeddings, DEFAULT_CHUNKER)
+    results, signals, library, con = open_tools(args.db, args.index_dir, args.embeddings)
     if results is None and library is None:
         print("Nothing to answer from: build the results database or ingest documents first.",
               file=sys.stderr)
         return 2
 
-    answer = ask_copilot(args.question, model=make_model(args.model), results=results,
-                         library=library, model_name=args.model)
+    answer = ask_with_fallback(args.question, [args.model, args.fallback_model], make_model,
+                               results=results, library=library, signals=signals,
+                               use_router=args.router)
     print(answer.render(verbose=args.verbose))
     if con is not None:
         con.close()

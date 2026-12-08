@@ -4,6 +4,8 @@ Tables
     sources         one row per loaded file: where it came from and its checksum
     results         the standard results table, tagged with source_id
     position_scope  how far each position's race reaches (national, province, ...)
+    pageviews       daily Wikipedia pageviews per article (the attention signal)
+    pageviews_meta  the file the pageviews came from, with its checksum
 
 A reload of the same source_id replaces that source's rows in one transaction,
 so a failed load never leaves half a source behind.
@@ -111,6 +113,53 @@ def load_results(
         con.execute("ROLLBACK")
         raise
     return len(staged)
+
+
+PAGEVIEWS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pageviews (
+    date      DATE,
+    project   VARCHAR,
+    article   VARCHAR,
+    country   VARCHAR,
+    sub_index VARCHAR,
+    views     BIGINT,
+    pulled_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS pageviews_meta (
+    file_name   VARCHAR,
+    file_sha256 VARCHAR,
+    row_count   BIGINT,
+    loaded_at   TIMESTAMP,
+    licence     VARCHAR
+);
+"""
+PAGEVIEWS_COLUMNS = ["date", "project", "article", "country", "sub_index", "views", "pulled_at"]
+
+
+def load_pageviews(con: duckdb.DuckDBPyConnection, path: str | Path) -> int:
+    """Replace the pageviews table with one fetch file (from workbench.fetch_pageviews)."""
+    frame = pd.read_csv(path, dtype={"views": "int64"}, keep_default_na=False)
+    missing = [c for c in PAGEVIEWS_COLUMNS if c not in frame.columns]
+    if missing:
+        raise ValueError(f"{path} is missing columns: {missing}")
+    frame = frame[PAGEVIEWS_COLUMNS].assign(date=pd.to_datetime(frame["date"]).dt.date)
+    con.execute(PAGEVIEWS_SCHEMA)
+    con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("DELETE FROM pageviews")
+        con.register("staged_pageviews", frame)
+        con.execute("INSERT INTO pageviews SELECT * FROM staged_pageviews")
+        con.unregister("staged_pageviews")
+        con.execute("DELETE FROM pageviews_meta")
+        con.execute("INSERT INTO pageviews_meta VALUES (?, ?, ?, ?, ?)",
+                    [Path(path).name, sha256_of(path), len(frame),
+                     datetime.now(timezone.utc).replace(tzinfo=None),
+                     "CC0 (Wikimedia pageviews, human traffic only)"])
+        con.execute("COMMIT")
+    except Exception:
+        con.execute("ROLLBACK")
+        raise
+    return len(frame)
 
 
 def load_position_scope(con: duckdb.DuckDBPyConnection, path: str | Path) -> None:

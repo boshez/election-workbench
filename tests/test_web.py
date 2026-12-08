@@ -67,7 +67,7 @@ def test_wrong_password_keeps_it_locked_and_the_right_one_opens(env):
     assert not at.tabs
     at.text_input[0].set_value(PASSWORD)
     at.button[0].click().run()
-    assert [t.label for t in at.tabs] == ["Ask", "Search documents", "Results"]
+    assert [t.label for t in at.tabs] == ["Ask", "Search documents", "Results", "Attention"]
 
 
 def test_lock_button_locks_again(env):
@@ -186,4 +186,63 @@ def test_settings_can_come_from_the_hosts_secrets_box(env, monkeypatch):
     assert not at.error  # not locked for want of a password
     at.text_input[0].set_value(PASSWORD)
     at.button[0].click().run()
-    assert [t.label for t in at.tabs] == ["Ask", "Search documents", "Results"]
+    assert [t.label for t in at.tabs] == ["Ask", "Search documents", "Results", "Attention"]
+
+
+# ------------------------------------------------- follow-ups, steps, feedback
+
+def _script(*replies):
+    queue = iter(replies)
+    return lambda spec=None: ScriptedModel(messages=iter(next(queue)))
+
+
+def _walk(node):
+    yield node
+    children = getattr(node, "children", None)
+    if isinstance(children, dict):
+        for child in children.values():
+            yield from _walk(child)
+
+
+def test_follow_ups_use_earlier_results_until_a_new_conversation(env, monkeypatch):
+    monkeypatch.setattr(answer_mod, "make_model", _script(
+        [call("contest_results", year=2022, position="PRESIDENT", top_n=2),
+         AIMessage(content="Ana Alpha led with 1,240 votes [T1].")],
+        [AIMessage(content="Ben Bravo was second with 980 votes [T1].")]))
+    at = opened()
+    at.chat_input[0].set_value("Who led in 2022?").run()
+    at.chat_input[0].set_value("And who came second?").run()
+    texts = [m.value for m in at.markdown]
+    assert "Ben Bravo was second with 980 votes [T1]." in texts
+    assert not any("numbers appear in no tool result" in w.value for w in at.warning)
+    next(b for b in at.button if b.label == "New conversation").click().run()
+    assert not [e for e in _walk(at.main) if getattr(e, "type", "") == "chat_message"]
+
+
+def test_steps_show_live_and_feedback_is_saved(env, monkeypatch):
+    monkeypatch.setattr(answer_mod, "make_model", _script(
+        [call("contest_results", year=2022, position="PRESIDENT", top_n=1),
+         AIMessage(content="Ana Alpha led [T1].")]))
+    at = opened()
+    at.chat_input[0].set_value("Who led in 2022?").run()
+    status = next(e for e in _walk(at.main) if getattr(e, "type", "") == "status")
+    assert any("Looking up results" in getattr(e, "value", "") for e in _walk(status))
+    at.feedback[0].set_value(1).run()
+    saved = (env / "feedback.jsonl").read_text()
+    assert '"rating": "up"' in saved and "Ana Alpha led" in saved
+
+
+def test_attention_tab_charts_a_signal(env, monkeypatch):
+    import pandas as pd
+    from workbench import db
+    days = pd.date_range("2022-04-01", "2022-06-30")
+    path = env / "pageviews.csv"
+    pd.DataFrame({"date": days.strftime("%Y-%m-%d"), "project": "en.wikipedia", "article": "Ana_Alpha",
+                  "country": "PH", "sub_index": "attention", "views": range(len(days)),
+                  "pulled_at": "2026-12-08T00:00:00Z"}).to_csv(path, index=False)
+    con = db.connect(env / "test.duckdb")
+    db.load_pageviews(con, path)
+    con.close()
+    at = opened()
+    captions = [c.value for c in at.tabs[3].caption]
+    assert any(c.startswith("Peak") for c in captions)

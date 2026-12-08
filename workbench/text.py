@@ -61,3 +61,30 @@ def last_name_of(candidate: str | None) -> str | None:
     if not candidate:
         return None
     return candidate.split(",", 1)[0].strip() or None
+
+
+_PARTICLES = {"DE", "DEL", "DELA", "DELOS", "DI", "DA", "LA", "LOS", "VAN", "VON", "Y"}
+_KEEP_UPPER = {"II", "III", "IV", "V"}
+
+
+def _title_word(word: str, first: bool) -> str:
+    if word in _KEEP_UPPER:
+        return word
+    if word in _PARTICLES and not first:
+        return word.lower()
+    return "-".join(part[:1] + part[1:].lower() for part in word.split("-"))
+
+
+def display_name(candidate: str | None) -> str | None:
+    """"MARCOS, BONGBONG" -> "Bongbong Marcos"; "DELA ROSA, BATO" -> "Bato dela Rosa".
+
+    Only for writing answers: matching always uses the stored form. Text after the
+    comma is kept whole, so a slogan the source appended to a name stays visible.
+    """
+    if not candidate:
+        return candidate
+    last, _, given = candidate.partition(",")
+    given_words = given.split()
+    suffix = [w for w in given_words if w.rstrip(".") in {"JR", "SR"} | _KEEP_UPPER]
+    words = [w for w in given_words if w not in suffix] + last.split() + suffix
+    return " ".join(_title_word(word, i == 0) for i, word in enumerate(words)) or candidate

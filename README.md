@@ -23,7 +23,7 @@ uv run pytest
 ```
 
 `uv sync` installs Python 3.12 and the packages into `.venv`. `uv run pytest` should end
-with "95 passed". If `uv` is not installed, run
+with "122 passed". If `uv` is not installed, run
 `curl -LsSf https://astral.sh/uv/install.sh | sh` first and open a new Terminal tab.
 
 ## Phase 1: results database
@@ -190,43 +190,66 @@ The first grades search only and is free. The second also grades the answers and
 ## Phase 2: the copilot
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-uv run python -m workbench.copilot "Who led the 2022 presidential race in Cebu?"
+export WORKBENCH_MODEL=google_genai:gemini-3.5-flash-lite GOOGLE_API_KEY=...   # or a local model
+uv run python -m workbench.copilot "Who led the 2022 presidential race in Cebu province?"
 uv run python -m workbench.copilot --verbose "How did Leni Robredo do across elections?"
 ```
 
-The copilot is an agent (LangChain's `create_agent`, which runs on LangGraph) with six
-tools: the five query tools from Phase 1 and `search_documents` from the library. It
-decides which to call, can call several, and retries when a tool refuses a request.
-`--verbose` shows each call. It uses whatever is built: the results database, the
-document index, or both. Every run is logged to `data/logs/copilot_log.jsonl`.
+The copilot is an agent (LangChain's `create_agent`, which runs on LangGraph). It decides
+which tools to call, can call several, and retries when a tool refuses a request.
+`--verbose` shows each call. Every run is logged to `data/logs/copilot_log.jsonl`.
+
+| Tool | What it does |
+| --- | --- |
+| `list_contests`, `contest_results`, `winners_by_area`, `candidate_history`, `find_areas` | The Phase 1 query tools over the results database |
+| `candidate_swing` | One candidate's share by area in two races (e.g. Robredo, 2016 VP to 2022 President), sorted by the size of the change |
+| `calculate` | Differences, sums, percent changes, shares and ratios, on numbers that already came back from a tool |
+| `list_signals`, `attention` | Daily Wikipedia pageviews by day, week or month, with the peak and any elections or outages in the range |
+| `search_documents` | The document library |
 
 ### How it works
 
 | Choice | Why |
 | --- | --- |
-| Every tool result gets a key (T1, T2 for results; D1, D2 for document excerpts) | The answer must cite keys, so each fact points to the exact call or passage it came from. |
+| Every tool result gets a key (T1, T2 for results, calculations and signals; D1, D2 for document excerpts) | The answer must cite keys, so each fact points to the exact call or passage it came from. |
 | Citations checked in code after the answer | A key no tool returned is flagged, and an answer with no valid key is marked "unsupported". |
-| Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. This enforces "numbers come only from tools". |
-| The model may not calculate | It quotes the tools' figures and says when a calculation is not done here. A calculation tool can be added later, so arithmetic is also done by code. |
-| Refused tool calls get no key | A wrong request (a governor race added up nationally, say) returns the tool's explanation, which the agent uses to retry. |
-| Long results are cut at 40 rows, with an instruction to narrow the query | Keeps cost down, and stops the model describing rows it never saw. |
-| Step limit (about 11 tool calls) | A confused run ends with NOT FOUND instead of looping and spending tokens. |
-| The caveats on cited results are printed under the answer by code | Notes such as "CEBU is also a province" or "overseas posts are left out" reach the reader even when the model drops them. |
-| Tool descriptions are the query tools' own docstrings | One source of truth for people and for the model. |
+| Numbers checked in code after the answer | Every number of 100 or more, and every decimal, must appear in a tool result, the question or a tool's arguments; others are listed as unverified. |
+| Arithmetic only through `calculate`, which refuses inputs no tool returned | The model never does sums in its head, and every computed number is still traceable to the data. |
+| Quotes before document keys are checked | For a document citation the model quotes a few words from the passage; code checks they are really there. This catches "right answer, wrong passage". |
+| Ambiguous place names come back as a question | "Cebu", "Quezon" or "San Jose" without a province is refused with the options, and the copilot asks which one (status "clarify") instead of guessing. |
+| Memory within a conversation | Earlier results stay citable and the model sees the last 3 turns, so "and in 2016?" works. |
+| Readable names | Tool rows carry `candidate_name` ("Bongbong Marcos") next to the stored form ("MARCOS, BONGBONG"). |
+| Caveats on cited results are printed under the answer by code | Notes such as "overseas posts are left out" reach the reader even when the model drops them. |
+| Optional router (`--router` or `WORKBENCH_ROUTER=1`) | One cheap call sorts the question (results, documents, both, out of scope) and the agent gets only the tools it needs. Off by default: turn it on if the test set says it helps. |
+| Optional fallback model (`--fallback-model` or `WORKBENCH_FALLBACK_MODEL`) | When the first model's quota runs out, the same question goes to the second. |
+| Long results cut at 40 rows; a step limit of about 11 tool calls | Keeps cost down and stops loops. |
+
+### Test set: how good is it?
+
+`config/copilot_eval.csv` holds 24 questions with known answers, taken from the database
+and the documents: results, swings, calculations, attention, documents, questions that
+should get NOT FOUND, and one that should get a "which one?" back.
+
+```bash
+uv run python -m workbench.eval_copilot                       # every question once
+uv run python -m workbench.eval_copilot --runs 3 --pause 5    # three times, gently
+uv run python -m workbench.eval_copilot --ids r_swing,d_first_test
+```
+
+Each answer is graded in code: status, tools called, expected numbers and phrases, cited
+source, and the copilot's own checks. It prints a score by group and saves every answer
+to `data/logs/eval_<time>.csv`. Run it after any change, and to compare models: the full
+set once is about 100 model calls, so on Gemini's free tier run it on its own day (or use
+the local model). Add real questions from the team as they come in.
 
 ### Known limits
 
-- Tested offline with a scripted stand-in model. The first real run is on your machine.
-- Small numbers (under 100, no decimals) are not checked, so ranks and seat counts
-  rely on the model copying them correctly.
+- Small numbers (under 100, no decimals) are not checked, so ranks and seat counts rely
+  on the model copying them correctly.
+- A document citation without a quote is only noted, not failed, and a quote proves the
+  words are in the passage, not that the passage supports the whole sentence.
+- Memory keeps 3 turns; start a new conversation when changing subject.
 - Each question makes several model calls, so it costs more than a single `ask`.
-- The checks confirm that a cited key exists and that numbers match a tool result, not
-  that the passage supports the sentence. `--verbose` lists passages that were
-  returned but not cited, which shows when a better passage was passed over.
-- 34 names in the 2022 data are both a province and a city or town (Cebu, Quezon,
-  Batangas...). A city-only query on one of them carries a note saying so, and the code
-  prints it under the answer even when the model leaves it out.
 
 ## Running without an API key: a local model
 
@@ -263,8 +286,12 @@ short of memory, use `qwen3.5:4b` in both commands above.
 
 ## The web page
 
-The same workbench in a browser, with three tabs: **Ask** (the copilot), **Search
-documents** (no AI, free) and **Results** (look up any race to check a number).
+The same workbench in a browser, with four tabs: **Ask** (the copilot, with follow-up
+questions and live steps), **Search documents** (no AI), **Results** (look up any race to
+check a number) and **Attention** (a chart of any Wikipedia signal). Each answer has
+thumbs up and down; ratings go to `data/logs/feedback.jsonl`, and the sidebar has buttons
+to download the questions and the feedback (download them before the hosted app
+restarts, which wipes its logs). **New conversation** clears the memory.
 
 ### On the Mac
 
@@ -295,7 +322,11 @@ free tier (about 500 requests a day; each question uses several).
 WORKBENCH_PASSWORD = "the passphrase your boss will type"
 WORKBENCH_MODEL = "google_genai:gemini-3.5-flash-lite"
 GOOGLE_API_KEY = "your Gemini key"
+WORKBENCH_FALLBACK_MODEL = "google_genai:gemini-3.1-flash-lite"
 ```
+
+The fallback line is optional: when the first model's daily quota runs out, questions go to
+the second, which has its own quota.
 
 4. Deploy. The first start installs the packages, downloads the embedding model and
    indexes the documents, so it takes a few minutes. Then open the app and log in.
@@ -333,6 +364,13 @@ uv run python -m workbench.check_pageviews
 The fetch pulls daily views for the articles in `config/articles.csv` into a new,
 time-stamped file in `data/raw/`. The check writes a gap report, an election spike
 check and one plot per article to `outputs/`.
+
+To make a pull available to the copilot and the web page, load it into the database
+(this replaces the previous pull and leaves the results alone), then push the database:
+
+```bash
+uv run python -m workbench.build_db --pageviews data/raw/pageviews_<timestamp>.csv
+```
 
 - A `not_found` title is usually wrong or renamed. Copy the exact title from the
   Wikipedia address bar into `config/articles.csv`.
