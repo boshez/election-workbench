@@ -1,0 +1,382 @@
+"""Query tools: the only way the Phase 2 copilot will get numbers.
+
+Every tool
+- takes plain, typed arguments and checks them against what is in the database,
+- runs fixed SQL with bound parameters (no SQL text ever comes from a user or a model),
+- returns a ToolResult: the table, notes on how to read it, and where the data came from.
+
+The docstrings are written for the agent as much as for people: in Phase 2 they
+become the tool descriptions the model reads.
+"""
+
+from __future__ import annotations
+
+import difflib
+from dataclasses import dataclass, field
+
+import duckdb
+import pandas as pd
+
+from workbench.text import clean_text
+
+LEVEL_COLUMNS = {
+    "national": [],
+    "region": ["region"],
+    "province": ["province"],
+    "district": ["province", "district"],
+    "city": ["province", "city"],  # city names repeat across provinces
+}
+SCOPE_RANK = {"national": 0, "region": 1, "province": 2, "district": 3, "city": 4}
+MAX_HISTORY_CONTESTS = 40
+MAX_HISTORY_ROWS = 200
+
+
+class ToolError(ValueError):
+    """Bad arguments. The message says what is available or how to fix the call."""
+
+
+@dataclass
+class ToolResult:
+    tool: str
+    arguments: dict
+    data: pd.DataFrame
+    notes: list[str] = field(default_factory=list)
+    provenance: list[dict] = field(default_factory=list)
+
+    def to_dict(self, max_rows: int = 200) -> dict:
+        rows = self.data.head(max_rows).astype(object).where(self.data.head(max_rows).notna(), None)
+        return {
+            "tool": self.tool,
+            "arguments": self.arguments,
+            "row_count": len(self.data),
+            "truncated": len(self.data) > max_rows,
+            "rows": rows.to_dict("records"),
+            "notes": self.notes,
+            "provenance": self.provenance,
+        }
+
+
+class ResultsTools:
+    def __init__(self, con: duckdb.DuckDBPyConnection, source_id: str | None = None):
+        self.con = con
+        loaded = [row[0] for row in con.execute(
+            "SELECT source_id FROM sources ORDER BY source_id").fetchall()]
+        if source_id:
+            if source_id not in loaded:
+                raise ToolError(f"source_id {source_id!r} is not loaded. Loaded: {loaded}")
+            self.source_id = source_id
+        elif len(loaded) == 1:
+            self.source_id = loaded[0]
+        elif not loaded:
+            raise ToolError("No results are loaded yet. Run: python -m workbench.build_db --file ...")
+        else:
+            raise ToolError(f"Several sources are loaded {loaded}; pass source_id to pick one, "
+                            "so the same votes are never counted twice.")
+
+    # ----------------------------------------------------------------- helpers
+
+    def _provenance(self) -> list[dict]:
+        frame = self.con.execute(
+            "SELECT source_id, adapter, file_name, file_sha256, row_count, loaded_at, licence "
+            "FROM sources WHERE source_id = ?", [self.source_id]).df()
+        frame["loaded_at"] = frame["loaded_at"].astype(str)
+        return frame.to_dict("records")
+
+    def _scope(self, position: str) -> tuple[str, str]:
+        row = self.con.execute("SELECT scope, multi_seat FROM position_scope WHERE position = ?",
+                               [position]).fetchone()
+        if row is None:
+            raise ToolError(f"{position!r} has no scope in config/position_scope.csv, so it is "
+                            "not safe to add its votes up. Add a row for it and rebuild.")
+        return row[0], row[1]
+
+    def _require_contest(self, year: int, position: str) -> None:
+        found = self.con.execute(
+            "SELECT COUNT(*) FROM results WHERE source_id = ? AND year = ? AND position = ?",
+            [self.source_id, year, position]).fetchone()[0]
+        if found:
+            return
+        positions = [r[0] for r in self.con.execute(
+            "SELECT DISTINCT position FROM results WHERE source_id = ? AND year = ? ORDER BY 1",
+            [self.source_id, year]).fetchall()]
+        if positions:
+            raise ToolError(f"No {position!r} race in {year}. Positions in {year}: {positions}")
+        years = [r[0] for r in self.con.execute(
+            "SELECT DISTINCT year FROM results WHERE source_id = ? ORDER BY 1",
+            [self.source_id]).fetchall()]
+        raise ToolError(f"No data for {year}. Years loaded: {years}")
+
+    def _aggregate(self, year: int, position: str, level: str, region: str | None,
+                   province: str | None, city: str | None) -> tuple[pd.DataFrame, list[str], list[str]]:
+        """Votes per candidate per area, with race totals, shares and ranks."""
+        if level not in LEVEL_COLUMNS:
+            raise ToolError(f"level must be one of {list(LEVEL_COLUMNS)}")
+        position = clean_text(position) or ""
+        self._require_contest(year, position)
+        scope, multi_seat = self._scope(position)
+        if SCOPE_RANK[level] < SCOPE_RANK[scope]:
+            allowed = [lvl for lvl, rank in SCOPE_RANK.items() if rank >= SCOPE_RANK[scope]]
+            raise ToolError(f"{position} is decided at {scope} level, so its votes cannot be "
+                            f"added up at {level} level (that would merge separate races). "
+                            f"Use one of: {allowed}")
+
+        notes = []
+        where = ["source_id = ?", "year = ?", "position = ?"]
+        params: list = [self.source_id, year, position]
+        filters = {"region": region, "province": province, "city": city}
+        for column, value in filters.items():
+            if value:
+                where.append(f"{column} = ?")
+                params.append(clean_text(value))
+                notes.append(f"Filtered to {column} = {clean_text(value)}.")
+        if city and not province and self.con.execute(
+                "SELECT 1 FROM results WHERE source_id = ? AND year = ? AND province = ? LIMIT 1",
+                [self.source_id, year, clean_text(city)]).fetchone():
+            name = clean_text(city)
+            notes.append(f"{name} is also a province. These rows are only the city or town named "
+                         f"{name} (check the province column: several places can share the name). "
+                         f"For the whole province, use level=province with province={name}.")
+        whole_country = level == "national" and not any(filters.values())
+        if whole_country:
+            notes.append("National totals include overseas and absentee posts.")
+        else:
+            where.append("is_geographic IS NOT FALSE")
+            notes.append("Overseas and absentee posts are left out of area breakdowns.")
+
+        group = LEVEL_COLUMNS[level]
+        select_group = "".join(f"{column}, " for column in group)
+        frame = self.con.execute(
+            f"SELECT {select_group}candidate, mode(party) AS party, SUM(votes) AS votes "
+            f"FROM results WHERE {' AND '.join(where)} GROUP BY {select_group}candidate",
+            params).df()
+        if frame.empty:
+            raise ToolError("No rows match those filters. Use find_areas to check area names.")
+
+        frame["votes"] = frame["votes"].astype("int64")
+        if group:
+            grouped = frame.groupby(group, dropna=False)["votes"]
+            frame["race_total_votes"] = grouped.transform("sum")
+            frame["rank"] = grouped.rank(method="min", ascending=False).astype(int)
+        else:
+            frame["race_total_votes"] = frame["votes"].sum()
+            frame["rank"] = frame["votes"].rank(method="min", ascending=False).astype(int)
+        frame["share_pct"] = (100 * frame["votes"] / frame["race_total_votes"]).round(2)
+        frame = frame.sort_values([*group, "rank", "candidate"]).reset_index(drop=True)
+
+        if multi_seat == "yes":
+            notes.append("This race fills several seats. share_pct is a share of all votes cast "
+                         "in the race; where voters may pick several candidates (as for senator), "
+                         "it is not a share of voters.")
+        if (frame["race_total_votes"] == 0).any():
+            notes.append("Some areas have zero recorded votes; their shares are empty.")
+        return frame, group, notes
+
+    # ------------------------------------------------------------------- tools
+
+    def list_contests(self, year: int | None = None) -> ToolResult:
+        """List the races loaded: year, position, scope, candidate count and localities.
+
+        Use this first to see what years and positions exist. total_votes for local
+        positions is a sum over many separate races and is only a size guide.
+        """
+        where, params = "r.source_id = ?", [self.source_id]
+        if year is not None:
+            where += " AND r.year = ?"
+            params.append(year)
+        frame = self.con.execute(f"""
+            SELECT r.year, r.position, s.scope, s.multi_seat,
+                   COUNT(DISTINCT r.candidate) AS candidates,
+                   COUNT(DISTINCT coalesce(r.province, '') || '|' || coalesce(r.city, '')) AS localities,
+                   SUM(r.votes) AS total_votes
+            FROM results r LEFT JOIN position_scope s USING (position)
+            WHERE {where} GROUP BY ALL ORDER BY r.year, r.position""", params).df()
+        return ToolResult("list_contests", {"year": year}, frame,
+                          ["scope says how far one race reaches; empty scope means the "
+                           "position is not configured yet."], self._provenance())
+
+    def contest_results(self, year: int, position: str, level: str = "national",
+                        region: str | None = None, province: str | None = None,
+                        city: str | None = None, top_n: int = 10) -> ToolResult:
+        """Votes, share and rank for each candidate in one race, at one geographic level.
+
+        level: national, region, province, district or city. A race can be broken down
+        to finer levels than the one it is decided at, never coarser. Filters (region,
+        province, city) narrow the rows before adding up. top_n limits candidates per area.
+        """
+        frame, group, notes = self._aggregate(year, position, level, region, province, city)
+        if top_n:
+            frame = frame[frame["rank"] <= top_n].reset_index(drop=True)
+        args = {"year": year, "position": position, "level": level, "region": region,
+                "province": province, "city": city, "top_n": top_n}
+        columns = [*group, "rank", "candidate", "party", "votes", "share_pct", "race_total_votes"]
+        return ToolResult("contest_results", args, frame[columns], notes, self._provenance())
+
+    def winners_by_area(self, year: int, position: str, level: str = "province",
+                        region: str | None = None, province: str | None = None) -> ToolResult:
+        """The leading candidate in each area, with the runner-up and the margin.
+
+        Single-seat races only (president, governor, mayor and so on). margin_pct is
+        the gap between first and second place as a share of all votes in the area.
+        """
+        position = clean_text(position) or ""
+        self._require_contest(year, position)
+        if self._scope(position)[1] != "no":
+            raise ToolError(f"{position} elects several people, so a single winner per area "
+                            "does not apply. Use contest_results instead.")
+        frame, group, notes = self._aggregate(year, position, level, region, province, None)
+        keys = group or ["_all"]
+        if not group:
+            frame["_all"] = "NATIONAL"
+        ordered = frame.sort_values([*keys, "votes"], ascending=[*[True] * len(keys), False])
+        first = ordered.groupby(keys, dropna=False).nth(0).set_index(keys)
+        second = ordered.groupby(keys, dropna=False).nth(1).set_index(keys)
+        out = pd.DataFrame({
+            "leader": first["candidate"],
+            "leader_party": first["party"],
+            "leader_votes": first["votes"],
+            "leader_share_pct": first["share_pct"],
+            "runner_up": second["candidate"].reindex(first.index),
+            "runner_up_votes": second["votes"].reindex(first.index),
+            "race_total_votes": first["race_total_votes"],
+        })
+        gap = out["leader_votes"] - out["runner_up_votes"].fillna(0)
+        out["margin_pct"] = (100 * gap / out["race_total_votes"]).round(2)
+        out["tie"] = gap == 0
+        out = out.reset_index()
+        if not group:
+            out = out.drop(columns="_all")
+        if out["tie"].any():
+            notes.append("At least one area is a tie on these numbers.")
+        args = {"year": year, "position": position, "level": level, "region": region,
+                "province": province}
+        return ToolResult("winners_by_area", args, out, notes, self._provenance())
+
+    def candidate_history(self, last_name: str, first_name: str | None = None) -> ToolResult:
+        """Every race a candidate appears in: area, votes, share and rank in that race.
+
+        Matching is by last name, plus the start of the first name if given. Different
+        people can share a name, so check the positions and places before relying on it.
+        """
+        last = clean_text(last_name) or ""
+        where = "source_id = ? AND (last_name = ? OR candidate LIKE ? ESCAPE '\\')"
+        params: list = [self.source_id, last, _like_prefix(f"{last},")]
+        if first_name:
+            where += " AND candidate LIKE ? ESCAPE '\\'"
+            params.append(f"%, {_escape_like(clean_text(first_name) or '')}%")
+        matches = self.con.execute(
+            f"SELECT DISTINCT year, position, candidate FROM results WHERE {where} "
+            "ORDER BY year, position, candidate", params).df()
+        notes = []
+        if matches.empty:
+            raise ToolError(f"No candidate with last name {last!r}"
+                            + (f" and first name {first_name!r}" if first_name else "") + ".")
+        if len(matches) > MAX_HISTORY_CONTESTS:
+            notes.append(f"{len(matches)} matches; showing the first {MAX_HISTORY_CONTESTS}. "
+                         "Add first_name to narrow it down.")
+            matches = matches.head(MAX_HISTORY_CONTESTS)
+
+        frames = []
+        for match in matches.itertuples(index=False):
+            try:
+                scope, multi_seat = self._scope(match.position)
+            except ToolError:
+                notes.append(f"Skipped {match.year} {match.position}: no scope configured.")
+                continue
+            frames.append(self._race_rows(int(match.year), match.position, match.candidate,
+                                          scope).assign(multi_seat=multi_seat))
+        frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        if len(frame) > MAX_HISTORY_ROWS:
+            notes.append(f"{len(frame)} races found; showing the first {MAX_HISTORY_ROWS}. "
+                         "Common names match many different people: add first_name.")
+            frame = frame.head(MAX_HISTORY_ROWS)
+        notes.append("For races with several seats, compare rank with the number of seats.")
+        return ToolResult("candidate_history", {"last_name": last_name, "first_name": first_name},
+                          frame, notes, self._provenance())
+
+    def _race_rows(self, year: int, position: str, candidate: str, scope: str) -> pd.DataFrame:
+        """The candidate's votes, share and rank in every race of this contest they ran in.
+
+        Ranking happens in SQL with window functions, so a name that appears in
+        thousands of local races stays fast.
+        """
+        columns = LEVEL_COLUMNS[scope]
+        base = [self.source_id, year, position]
+        if columns:
+            geo = " AND is_geographic IS NOT FALSE"
+            join = " AND ".join(f"r.{c} IS NOT DISTINCT FROM races.{c}" for c in columns)
+            race_cols = ", ".join(f"r.{c}" for c in columns)
+            partition = f"PARTITION BY {', '.join(columns)}"
+            area = " || ' / ' || ".join(f"coalesce({c}, '?')" for c in columns)
+            sql = f"""
+                WITH races AS (
+                    SELECT DISTINCT {', '.join(columns)} FROM results
+                    WHERE source_id = ? AND year = ? AND position = ? AND candidate = ?{geo}),
+                agg AS (
+                    SELECT {race_cols}, r.candidate, SUM(r.votes) AS votes
+                    FROM results r JOIN races ON {join}
+                    WHERE r.source_id = ? AND r.year = ? AND r.position = ?
+                      AND r.is_geographic IS NOT FALSE
+                    GROUP BY ALL)"""
+            params = [*base, candidate, *base]
+        else:
+            partition, area = "", "'NATIONAL'"
+            sql = """
+                WITH agg AS (
+                    SELECT candidate, SUM(votes) AS votes FROM results
+                    WHERE source_id = ? AND year = ? AND position = ? GROUP BY candidate)"""
+            params = base
+        sql += f"""
+            SELECT {area} AS area, votes,
+                   RANK() OVER ({partition} ORDER BY votes DESC) AS rank,
+                   SUM(votes) OVER ({partition}) AS race_total,
+                   COUNT(*) OVER ({partition}) AS candidates_in_race,
+                   candidate
+            FROM agg QUALIFY candidate = ? ORDER BY area"""
+        frame = self.con.execute(sql, [*params, candidate]).df()
+        total = frame["race_total"].astype("float")
+        frame["share_pct"] = (100 * frame["votes"] / total.where(total > 0)).round(2)
+        frame.insert(0, "year", year)
+        frame.insert(1, "position", position)
+        return frame[["year", "position", "candidate", "area", "votes", "share_pct", "rank",
+                      "candidates_in_race"]].astype({"votes": "int64", "rank": "int64",
+                                                     "candidates_in_race": "int64"})
+
+    def find_areas(self, query: str, year: int | None = None) -> ToolResult:
+        """Find region, province and city names that contain the query text.
+
+        Use it to get the exact spelling before calling the other tools.
+        """
+        text = clean_text(query) or ""
+        pattern = f"%{_escape_like(text)}%"
+        where = ("source_id = ? AND is_geographic IS NOT FALSE AND (province LIKE ? ESCAPE '\\' "
+                 "OR city LIKE ? ESCAPE '\\' OR region LIKE ? ESCAPE '\\')")
+        params: list = [self.source_id, pattern, pattern, pattern]
+        if year is not None:
+            where += " AND year = ?"
+            params.append(year)
+        frame = self.con.execute(f"""
+            SELECT region, province, city, MIN(year) AS first_year, MAX(year) AS last_year,
+                   COUNT(DISTINCT year) AS years
+            FROM results WHERE {where}
+            GROUP BY region, province, city ORDER BY province, city LIMIT 50""", params).df()
+        notes = []
+        if frame.empty:
+            names = [r[0] for r in self.con.execute("""
+                SELECT DISTINCT name FROM (
+                    SELECT province AS name FROM results WHERE source_id = ?
+                    UNION SELECT city FROM results WHERE source_id = ?) WHERE name IS NOT NULL""",
+                [self.source_id, self.source_id]).fetchall()]
+            close = difflib.get_close_matches(text, names, n=5, cutoff=0.6)
+            notes.append(f"No area contains {text!r}. Closest names: {close}")
+        elif len(frame) == 50:
+            notes.append("Showing the first 50 matches; use a longer query.")
+        return ToolResult("find_areas", {"query": query, "year": year}, frame, notes,
+                          self._provenance())
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like_prefix(text: str) -> str:
+    return f"{_escape_like(text)}%"

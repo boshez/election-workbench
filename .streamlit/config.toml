@@ -1,0 +1,17 @@
+# Web page settings, read from the project folder both on the Mac and on Streamlit Community Cloud.
+# On the Mac, start the page with `--server.address localhost` (see the README) so it listens on
+# this machine only; the cloud host sets its own address.
+
+[server]
+headless = true
+# The experimental agent API is off by default; this keeps it off on purpose.
+enableAgentApi = false
+
+[browser]
+# Don't send usage statistics to Streamlit.
+gatherUsageStats = false
+
+[client]
+# Visitors see no developer menu and no error details (those go to the logs instead).
+toolbarMode = "viewer"
+showErrorDetails = "none"

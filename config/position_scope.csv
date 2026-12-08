@@ -1,0 +1,17 @@
+position,scope,multi_seat,note
+PRESIDENT,national,no,
+VICE PRESIDENT,national,no,
+SENATOR,national,yes,12 seats per election
+PARTY LIST,national,yes,Voters pick one group; seats are allocated by share
+GOVERNOR,province,no,
+VICE GOVERNOR,province,no,
+PROVINCIAL BOARD MEMBER,district,yes,Board district inside a province
+"MEMBER, HOUSE OF REPRESENTATIVES",district,no,Some cities span several districts
+MAYOR,city,no,
+VICE MAYOR,city,no,
+COUNCILOR,city,yes,
+ARMM REGIONAL GOVERNOR,region,no,
+ARMM REGIONAL VICE GOVERNOR,region,no,
+ARMM ASSEMBLYMAN,district,yes,Seat count not checked
+BARMM MEMBER OF PARLIAMENT,district,yes,Seat count not checked
+BARMM PARTY REPRESENTATIVE,region,yes,Seat count not checked

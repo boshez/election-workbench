@@ -1,0 +1,311 @@
+"""The workbench as a web page: ask the copilot, search the documents, browse results.
+
+Run it from the project folder:
+    export WORKBENCH_PASSWORD='a long passphrase'
+    export WORKBENCH_MODEL=ollama:qwen3.5:9b
+    uv run streamlit run workbench/web.py --server.address localhost
+
+The page stays locked until a password of 12+ characters is set, and every visitor
+must type it. Settings come from the same environment variables as the command line
+(WORKBENCH_MODEL, WORKBENCH_EMBEDDINGS), plus WORKBENCH_DB and WORKBENCH_INDEX_DIR
+to point at other data. On a host with a secrets file, `password = "..."` there
+works too.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import streamlit as st
+
+# `streamlit run workbench/web.py` puts workbench/ on the path, not the project folder.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from workbench import answer as answer_mod  # noqa: E402  (after the path fix)
+from workbench import copilot, db  # noqa: E402
+from workbench.library import (DEFAULT_CHUNKER, DEFAULT_EMBEDDINGS, INDEX_DIR,  # noqa: E402
+                               LIBRARY_DIR, SUPPORTED, Library)
+from workbench.tools import LEVEL_COLUMNS, ResultsTools, ToolError  # noqa: E402
+
+MIN_PASSWORD = 12
+WRONG_PASSWORD_DELAY = 2  # seconds; slows down guessing
+
+
+# ---------------------------------------------------------------- settings
+
+def _settings() -> dict:
+    return {
+        "db": Path(os.environ.get("WORKBENCH_DB", db.DEFAULT_DB)),
+        "index": Path(os.environ.get("WORKBENCH_INDEX_DIR", INDEX_DIR)),
+        "library_dir": Path(os.environ.get("WORKBENCH_LIBRARY_DIR", LIBRARY_DIR)),
+        "embeddings": os.environ.get("WORKBENCH_EMBEDDINGS", DEFAULT_EMBEDDINGS),
+        "model": os.environ.get("WORKBENCH_MODEL", answer_mod.DEFAULT_MODEL),
+    }
+
+
+def _secrets_into_environment() -> None:
+    """Copy plain top-level secrets (a cloud host's secrets box) into the environment, where the
+    rest of the workbench reads its settings. Values already set in the environment win."""
+    try:
+        items = list(st.secrets.items())
+    except Exception:  # no secrets file: settings come from the environment alone
+        return
+    for key, value in items:
+        if isinstance(value, (str, int, float, bool)):
+            os.environ.setdefault(key, str(value))
+
+
+def _expected_password() -> str | None:
+    if os.environ.get("WORKBENCH_PASSWORD"):
+        return os.environ["WORKBENCH_PASSWORD"]
+    try:
+        return st.secrets.get("password")
+    except Exception:  # no secrets file at all
+        return None
+
+
+def unlocked() -> bool:
+    """Show the password form until the right password is typed in this browser session."""
+    expected = _expected_password()
+    if not expected or len(expected) < MIN_PASSWORD:
+        st.error(f"The page is locked: set WORKBENCH_PASSWORD to a passphrase of at least "
+                 f"{MIN_PASSWORD} characters, then restart (see the README).")
+        return False
+    if st.session_state.get("unlocked"):
+        return True
+    _, middle, _ = st.columns([1, 2, 1])
+    middle.header("Election Modelling Workbench")
+    with middle.form("login"):
+        typed = st.text_input("Password", type="password")
+        if st.form_submit_button("Enter"):
+            if hmac.compare_digest(typed.encode(), expected.encode()):
+                st.session_state["unlocked"] = True
+                st.rerun()
+            time.sleep(WRONG_PASSWORD_DELAY)
+            st.error("Wrong password.")
+    return False
+
+
+# --------------------------------------------------------------- resources
+
+@st.cache_resource
+def _connection(path: str):
+    return db.connect(path, read_only=True)
+
+
+@st.cache_resource(show_spinner="Indexing the documents. This happens once, on the first start.")
+def _library(index: str, embeddings: str, library_dir: str) -> Library:
+    """Open the index, building it from the library folder if it is empty (a fresh cloud host)."""
+    docs = Library(Path(index), embeddings, DEFAULT_CHUNKER)
+    if docs.count() == 0 and _has_documents(Path(library_dir)):
+        docs.ingest(Path(library_dir))
+    return docs
+
+
+def _has_documents(folder: Path) -> bool:
+    return folder.is_dir() and any(p.suffix.lower() in SUPPORTED for p in folder.iterdir())
+
+
+def results_tools(settings: dict) -> ResultsTools | None:
+    """One cursor per browser session: a DuckDB connection is not safe to share across threads."""
+    if not settings["db"].exists():
+        return None
+    if st.session_state.get("results_for") != str(settings["db"]):
+        try:
+            tools = ResultsTools(_connection(str(settings["db"])).cursor())
+        except ToolError as error:
+            st.sidebar.warning(f"Results: {error}")
+            return None
+        st.session_state["results"], st.session_state["results_for"] = tools, str(settings["db"])
+    return st.session_state["results"]
+
+
+def library(settings: dict) -> Library | None:
+    if not (settings["index"] / "index_info.json").exists() and not _has_documents(settings["library_dir"]):
+        return None
+    return _library(str(settings["index"]), settings["embeddings"], str(settings["library_dir"]))
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _model_problem(spec: str) -> str | None:
+    return answer_mod.model_problem(spec)
+
+
+# ------------------------------------------------------------------ copilot
+
+def show_answer(answer: copilot.CopilotAnswer) -> None:
+    if answer.status == "unsupported":
+        st.warning("This answer cites no tool result, so treat it as unsupported.")
+    elif answer.status == "gave_up":
+        st.warning("The copilot hit its step limit before finishing.")
+    st.markdown(answer.text)
+    if answer.unknown_keys:
+        st.warning(f"Cites {', '.join(answer.unknown_keys)}, which no tool returned.")
+    if answer.unverified_numbers:
+        st.warning("These numbers appear in no tool result: " + ", ".join(answer.unverified_numbers))
+    if answer.data_notes:
+        st.info("**Notes from the data** (added by code, whatever the answer says)\n\n"
+                + "\n".join(f"- [{n['key']}] {n['note']}" for n in answer.data_notes))
+    if answer.sources:
+        st.caption("Sources: " + " · ".join(f"[{s['key']}] {s['label']}" for s in answer.sources))
+    with st.expander("How it got this answer"):
+        for call in answer.tool_calls:
+            tag = "refused" if call.get("refused") else (call.get("key") or ", ".join(call.get("keys", [])) or "-")
+            st.code(f"{call['tool']}({json.dumps(call['arguments'], ensure_ascii=False)}) -> {tag}",
+                    language=None, wrap_lines=True)
+            if call.get("refused"):
+                st.caption(f"Refused: {call['refused']}")
+        if answer.uncited:
+            st.caption("Returned but not cited: "
+                       + " · ".join(f"[{e['key']}] {e['label']}" for e in answer.uncited))
+
+
+def _failure_message(error: Exception) -> str:
+    """A plain message for the page; the full error goes to the logs (the host's "Manage app")."""
+    print(f"Model call failed: {error!r}", file=sys.stderr)
+    text = f"{type(error).__name__} {error}"
+    lowered = text.lower()
+    if "429" in text or "RESOURCE_EXHAUSTED" in text or "rate limit" in lowered:
+        return ("The AI model's free quota is used up for the moment. Wait a minute and ask "
+                "again; if it keeps happening, the daily limit is reached.")
+    if "api key" in lowered or "api_key" in lowered or "PermissionDenied" in text or "401" in text:
+        return ("The AI model refused the API key. Check GOOGLE_API_KEY in the app's secrets "
+                "(or the key for whichever model WORKBENCH_MODEL names).")
+    if "404" in text or "NOT_FOUND" in text:
+        return (f"The AI model {os.environ.get('WORKBENCH_MODEL', '')!r} was not found. Set "
+                "WORKBENCH_MODEL to another model, e.g. google_genai:gemini-3.8-flash.")
+    return f"The model failed: {type(error).__name__}. Try again in a moment."
+
+
+def ask_tab(settings: dict, results, docs) -> None:
+    st.caption("Ask about election results or the team's documents. Each question is answered "
+               "on its own, without memory of earlier ones. Every answer cites its sources.")
+    history = st.session_state.setdefault("history", [])
+    conversation = st.container()  # created first, so the question box stays below it
+    with conversation:
+        for item in history:
+            with st.chat_message("user"):
+                st.markdown(item.question)
+            with st.chat_message("assistant"):
+                show_answer(item)
+
+    problem = _model_problem(settings["model"])
+    if problem:
+        st.error(problem)
+    if results is None and docs is None:
+        st.error("Nothing to answer from: build the results database or ingest documents first.")
+    question = st.chat_input("e.g. Who led the 2022 presidential race in Cebu province?",
+                             disabled=bool(problem) or (results is None and docs is None))
+    if not question:
+        return
+    with conversation:
+        with st.chat_message("user"):
+            st.markdown(question)
+        with st.chat_message("assistant"):
+            with st.spinner("Working on it. A local model can take a minute."):
+                try:
+                    answer = copilot.ask_copilot(
+                        question, model=answer_mod.make_model(settings["model"]), results=results,
+                        library=docs, model_name=settings["model"], log_path=copilot.LOG_PATH)
+                except Exception as error:  # the model server stopped mid-answer, say
+                    st.error(_failure_message(error))
+                    return
+            show_answer(answer)
+    history.append(answer)
+
+
+# ------------------------------------------------------------------ search
+
+def search_tab(docs) -> None:
+    st.caption("Search the document library directly. No AI is involved and nothing is generated.")
+    if docs is None:
+        st.info("No documents are indexed yet.")
+        return
+    left, mid, right = st.columns([4, 1, 1])
+    query = left.text_input("Search for", key="search_query")
+    country = mid.selectbox("Country", ["Any", "PH", "PK"], key="search_country")
+    k = right.number_input("Passages", 1, 20, 6, key="search_k")
+    if not query:
+        return
+    hits = docs.search(query, k=int(k), country=None if country == "Any" else country)
+    if not hits:
+        st.info("No documents match.")
+    for hit in hits:
+        meta = hit.metadata
+        with st.expander(f"{hit.rank}. {hit.label()}", expanded=hit.rank <= 2):
+            st.caption(f"{meta.get('file')} · {meta.get('country') or '-'} {meta.get('year') or ''}")
+            st.markdown(hit.text)
+
+
+# ------------------------------------------------------------------ results
+
+def results_tab(results: ResultsTools | None) -> None:
+    st.caption("Look up any race directly from the results database, to check a number "
+               "the copilot gave.")
+    if results is None:
+        st.info("No results database is loaded yet.")
+        return
+    contests = results.list_contests().data
+    years = sorted(contests["year"].unique().tolist(), reverse=True)
+    c1, c2, c3 = st.columns(3)
+    year = c1.selectbox("Year", years, key="r_year")
+    positions = sorted(contests.loc[contests["year"] == year, "position"].tolist())
+    position = c2.selectbox("Position", positions, key="r_position")
+    level = c3.selectbox("Level", list(LEVEL_COLUMNS), key="r_level")
+    provinces = [row[0] for row in results.con.execute(
+        "SELECT DISTINCT province FROM results WHERE source_id = ? AND year = ? AND position = ? "
+        "AND province IS NOT NULL AND is_geographic IS NOT FALSE ORDER BY 1",
+        [results.source_id, year, position]).fetchall()]
+    c4, c5, c6 = st.columns(3)
+    province = c4.selectbox("Province (optional)", ["All"] + provinces, key="r_province")
+    city = c5.text_input("City or town (optional)", key="r_city")
+    top_n = c6.number_input("Candidates per area", 1, 100, 10, key="r_top_n")
+    try:
+        result = results.contest_results(int(year), position, level=level,
+                                         province=None if province == "All" else province,
+                                         city=city or None, top_n=int(top_n))
+    except ToolError as error:
+        st.warning(str(error))
+        return
+    counts = {c: st.column_config.NumberColumn(format="localized")  # 1,546,684 not 1546684
+              for c in ("votes", "race_total_votes") if c in result.data.columns}
+    st.dataframe(result.data, hide_index=True, width="stretch", column_config=counts)
+    for note in result.notes:
+        st.caption(note)
+    if result.provenance:
+        st.caption("From " + ", ".join(p.get("file_name", "?") for p in result.provenance))
+
+
+# --------------------------------------------------------------------- page
+
+def main() -> None:
+    st.set_page_config(page_title="Election Modelling Workbench", layout="wide")
+    _secrets_into_environment()
+    if not unlocked():
+        return
+    settings = _settings()
+    results, docs = results_tools(settings), library(settings)
+    with st.sidebar:
+        st.subheader("Workbench")
+        st.write("Results database:", "loaded" if results else "missing")
+        st.write("Documents:", f"{docs.count():,} passages" if docs else "missing")
+        st.write("AI model:", f"`{settings['model']}`")
+        if st.button("Lock"):
+            st.session_state.clear()
+            st.rerun()
+    st.title("Election Modelling Workbench")
+    ask, search, browse = st.tabs(["Ask", "Search documents", "Results"])
+    with ask:
+        ask_tab(settings, results, docs)
+    with search:
+        search_tab(docs)
+    with browse:
+        results_tab(results)
+
+
+main()

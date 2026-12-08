@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Data stays out of git except what the hosted page needs: the results database and the
+# library documents. Raw downloads, the search index (rebuilt on first start) and logs stay out.
+data/*
+!data/workbench.duckdb
+!data/library/
+outputs/
+
+# macOS
+.DS_Store
+
+# Streamlit secrets (a password lives here if you use the file instead of WORKBENCH_PASSWORD)
+.streamlit/secrets.toml

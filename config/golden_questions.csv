@@ -1,0 +1,13 @@
+question,expected_file,expected_page,expected_phrase,country,year_from,year_to,should_find,notes
+What should the cultural index be tested against first?,How to Build a Cultural Index for Election Modelling.md,,Start with poll movements as the target,,,,yes,Step 1: poll movements
+Where can I get Pakistan National Assembly election results as a CSV?,How to Build a Cultural Index for Election Modelling.md,,Gallup Pakistan Elections Database,PK,,,yes,Pakistan sources table
+How is the trailing z-score calculated?,How to Build a Cultural Index for Election Modelling.md,,Convert to a trailing z-score,,,,yes,Step 4 formula
+"What does the block permutation test check, and how long should the blocks be?",How to Build a Cultural Index for Election Modelling.md,,block permutation test,,,,yes,Step 6
+Which Philippine sources give religion and language data by region?,How to Build a Cultural Index for Election Modelling.md,,"Releases on ethnicity, religious affiliation",PH,,,yes,"Slow layer, Philippines"
+What would the workbench cost per month on a lean setup?,Election Modelling Workbench Proposal and Plan (v1 draft).md,,Running costs are small,,,,yes,Budget table
+Which vector store and AI model does the tech stack use?,Election Modelling Workbench Proposal and Plan (v1 draft).md,,Chroma with local embeddings,,,,yes,Tech stack table
+What are the risks around data licences and what is the fallback?,Election Modelling Workbench Proposal and Plan (v1 draft).md,,Reuse terms for Philippine results datasets,,,,yes,Risks table
+"What were the three scoping options A, B and C?",election_and_vibe_index_brief.pdf,4,Three Scoping Options,,,,yes,Brief page 4
+What is checked at Gate 2 of the build plan?,,,,,,,no,"Only in the plan's diagram, which the Markdown export drops"
+Who topped the 2025 Philippine Senate election?,,,,,,,no,Not in any library document
+What is Pulse Asia's sample size and margin of error?,,,,,,,no,Not in any library document
